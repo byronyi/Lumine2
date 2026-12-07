@@ -587,7 +587,13 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>CALIB_<wbr>PATH</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional 3-frame SmoothQuant + MSE calibration file (.pt) for W4_<wbr>MLP; absorbed into norm2 and up_<wbr>proj scales with zero runtime overhead. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional calibration or pre-packed GPTQ file (.pt) for W4_<wbr>MLP; scales are absorbed into norm2 and up_<wbr>proj with zero runtime overhead. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP_<wbr>SKIP_<wbr>LAYERS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Comma-separated transformer layer indices to keep in FP8 when W4_<wbr>MLP is enabled (e.g. &#x27;4,5,6,7&#x27; or &#x27;12,13,14,15&#x27;). Empty keeps all 32 layers in W4. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>

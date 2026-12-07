@@ -579,12 +579,33 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w4_mlp_mode = (config.get_str("W4_MLP") or "off").strip().lower()
     w4_lm_head = config.get_bool("W4_LM_HEAD")
     w4_calib_path = config.get_str("W4_CALIB_PATH") or ""
+    w4_skip_raw = (config.get_str("W4_MLP_SKIP_LAYERS") or "").strip()
+    w4_skip_layers: set[int] = set()
+    if w4_skip_raw:
+        for tok in w4_skip_raw.split(","):
+            tok = tok.strip()
+            if tok:
+                w4_skip_layers.add(int(tok))
     w4_calib = None
+    w4_prepacked_layers = None
     if w4_mlp_mode != "off" and w4_calib_path and Path(w4_calib_path).exists():
-        w4_calib = torch.load(w4_calib_path, map_location="cpu", weights_only=False)
-        print(f"[sash] loaded W4_MLP calibration from {w4_calib_path} (mode={w4_mlp_mode})", flush=True)
+        raw_calib = torch.load(w4_calib_path, map_location="cpu", weights_only=False)
+        if isinstance(raw_calib, dict) and raw_calib.get("format") == "w4_g128_prepacked_v1":
+            w4_prepacked_layers = raw_calib["layers"]
+            print(
+                f"[sash] loaded pre-packed W4_MLP weights from {w4_calib_path} "
+                f"(mode={w4_mlp_mode}, layers={len(w4_prepacked_layers)}, skip={sorted(w4_skip_layers)})",
+                flush=True,
+            )
+        else:
+            w4_calib = raw_calib
+            print(
+                f"[sash] loaded W4_MLP calibration from {w4_calib_path} "
+                f"(mode={w4_mlp_mode}, skip={sorted(w4_skip_layers)})",
+                flush=True,
+            )
     elif w4_mlp_mode != "off":
-        print(f"[sash] W4_MLP={w4_mlp_mode} (uncalibrated RTN)", flush=True)
+        print(f"[sash] W4_MLP={w4_mlp_mode} (uncalibrated RTN, skip={sorted(w4_skip_layers)})", flush=True)
 
     w.lm_w4 = None
     w.lm_sg = None
@@ -637,42 +658,63 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         lw.gateup_sg = None
         lw.down_w4 = None
         lw.down_sg = None
-        if w4_mlp_mode != "off":
-            gate_w = slice0(sd[lp + "mlp.gate_proj.weight"]).to(DTYPE).to(DEVICE)
-            up_w   = slice0(sd[lp + "mlp.up_proj.weight"]).to(DTYPE).to(DEVICE)
-            down_w = slice1(sd[lp + "mlp.down_proj.weight"]).to(DTYPE).to(DEVICE)
-            layer_cal = w4_calib.get(i) if isinstance(w4_calib, dict) else None
-            if layer_cal is not None:
-                alpha_gu = float(layer_cal.get("alpha_gateup", layer_cal.get("alpha", 0.35)))
-                alpha_dn = float(layer_cal.get("alpha_down", layer_cal.get("alpha", 0.35)))
-                x_max = layer_cal["x_absmax"].to(DEVICE)
-                w1_max = torch.maximum(gate_w.float().abs().amax(dim=0), up_w.float().abs().amax(dim=0))
-                s1 = compute_smooth_scale(x_max, w1_max, alpha=alpha_gu)
-                # Absorb 1/s1 into post_attention_layernorm (zero runtime overhead)
-                lw.norm2 = ((1.0 + lw.norm2.float()) / s1 - 1.0).to(DTYPE)
-                gate_w = (gate_w.float() * s1[None, :]).to(DTYPE)
-                up_w   = (up_w.float() * s1[None, :]).to(DTYPE)
-                act_sq1 = layer_cal["x_sq_mean"].to(DEVICE).float() / (s1 * s1).clamp(min=1e-12)
-
-                gate_w4, gate_sg = pack_w4_g128(gate_w, act_sq=act_sq1)
-                up_w4,   up_sg   = pack_w4_g128(up_w,   act_sq=act_sq1)
-
-                h_max = slice0(layer_cal["h_absmax"]).to(DEVICE)
-                w2_max = down_w.float().abs().amax(dim=0)
-                s2 = compute_smooth_scale(h_max, w2_max, alpha=alpha_dn)
-                # Absorb 1/s2 into up_proj per-row group scales (zero runtime overhead & zero quant loss)
-                up_sg = (up_sg.float() / s2[:, None]).to(DTYPE)
-                down_w = (down_w.float() * s2[None, :]).to(DTYPE)
-                act_sq2 = slice0(layer_cal["h_sq_mean"]).to(DEVICE).float() / (s2 * s2).clamp(min=1e-12)
-                lw.down_w4, lw.down_sg = pack_w4_g128(down_w, act_sq=act_sq2)
+        if w4_mlp_mode != "off" and i not in w4_skip_layers:
+            pre_layer = w4_prepacked_layers.get(i) if isinstance(w4_prepacked_layers, dict) else None
+            if pre_layer is not None:
+                lw.norm2 = pre_layer["norm2"].to(device=DEVICE, dtype=DTYPE)
+                gu_w4 = pre_layer["gateup_w4"]
+                gu_sg = pre_layer["gateup_sg"]
+                dn_w4 = pre_layer["down_w4"]
+                dn_sg = pre_layer["down_sg"]
+                if tp_size == 2:
+                    g_w4, u_w4 = gu_w4.chunk(2, dim=0)
+                    g_sg, u_sg = gu_sg.chunk(2, dim=0)
+                    lw.gateup_w4 = torch.cat([slice0(g_w4), slice0(u_w4)], dim=0).to(DEVICE).contiguous()
+                    lw.gateup_sg = torch.cat([slice0(g_sg), slice0(u_sg)], dim=0).to(device=DEVICE, dtype=DTYPE).contiguous()
+                    lw.down_w4 = slice1(dn_w4).to(DEVICE).contiguous()
+                    lw.down_sg = slice1(dn_sg).to(device=DEVICE, dtype=DTYPE).contiguous()
+                else:
+                    lw.gateup_w4 = gu_w4.to(DEVICE).contiguous()
+                    lw.gateup_sg = gu_sg.to(device=DEVICE, dtype=DTYPE).contiguous()
+                    lw.down_w4 = dn_w4.to(DEVICE).contiguous()
+                    lw.down_sg = dn_sg.to(device=DEVICE, dtype=DTYPE).contiguous()
+                lw.gateup_fp8 = lw.gateup_s = lw.down_fp8 = lw.down_s = None
             else:
-                gate_w4, gate_sg = pack_w4_g128(gate_w)
-                up_w4,   up_sg   = pack_w4_g128(up_w)
-                lw.down_w4, lw.down_sg = pack_w4_g128(down_w)
-            lw.gateup_w4 = torch.cat([gate_w4, up_w4], dim=0).contiguous()
-            lw.gateup_sg = torch.cat([gate_sg, up_sg], dim=0).contiguous()
-            lw.gateup_fp8 = lw.gateup_s = lw.down_fp8 = lw.down_s = None
-            del gate_w, up_w, down_w, gate_w4, gate_sg, up_w4, up_sg
+                gate_w = slice0(sd[lp + "mlp.gate_proj.weight"]).to(DTYPE).to(DEVICE)
+                up_w   = slice0(sd[lp + "mlp.up_proj.weight"]).to(DTYPE).to(DEVICE)
+                down_w = slice1(sd[lp + "mlp.down_proj.weight"]).to(DTYPE).to(DEVICE)
+                layer_cal = w4_calib.get(i) if isinstance(w4_calib, dict) else None
+                if layer_cal is not None:
+                    alpha_gu = float(layer_cal.get("alpha_gateup", layer_cal.get("alpha", 0.35)))
+                    alpha_dn = float(layer_cal.get("alpha_down", layer_cal.get("alpha", 0.35)))
+                    x_max = layer_cal["x_absmax"].to(DEVICE)
+                    w1_max = torch.maximum(gate_w.float().abs().amax(dim=0), up_w.float().abs().amax(dim=0))
+                    s1 = compute_smooth_scale(x_max, w1_max, alpha=alpha_gu)
+                    # Absorb 1/s1 into post_attention_layernorm (zero runtime overhead)
+                    lw.norm2 = ((1.0 + lw.norm2.float()) / s1 - 1.0).to(DTYPE)
+                    gate_w = (gate_w.float() * s1[None, :]).to(DTYPE)
+                    up_w   = (up_w.float() * s1[None, :]).to(DTYPE)
+                    act_sq1 = layer_cal["x_sq_mean"].to(DEVICE).float() / (s1 * s1).clamp(min=1e-12)
+
+                    gate_w4, gate_sg = pack_w4_g128(gate_w, act_sq=act_sq1)
+                    up_w4,   up_sg   = pack_w4_g128(up_w,   act_sq=act_sq1)
+
+                    h_max = slice0(layer_cal["h_absmax"]).to(DEVICE)
+                    w2_max = down_w.float().abs().amax(dim=0)
+                    s2 = compute_smooth_scale(h_max, w2_max, alpha=alpha_dn)
+                    # Absorb 1/s2 into up_proj per-row group scales (zero runtime overhead & zero quant loss)
+                    up_sg = (up_sg.float() / s2[:, None]).to(DTYPE)
+                    down_w = (down_w.float() * s2[None, :]).to(DTYPE)
+                    act_sq2 = slice0(layer_cal["h_sq_mean"]).to(DEVICE).float() / (s2 * s2).clamp(min=1e-12)
+                    lw.down_w4, lw.down_sg = pack_w4_g128(down_w, act_sq=act_sq2)
+                else:
+                    gate_w4, gate_sg = pack_w4_g128(gate_w)
+                    up_w4,   up_sg   = pack_w4_g128(up_w)
+                    lw.down_w4, lw.down_sg = pack_w4_g128(down_w)
+                lw.gateup_w4 = torch.cat([gate_w4, up_w4], dim=0).contiguous()
+                lw.gateup_sg = torch.cat([gate_sg, up_sg], dim=0).contiguous()
+                lw.gateup_fp8 = lw.gateup_s = lw.down_fp8 = lw.down_s = None
+                del gate_w, up_w, down_w, gate_w4, gate_sg, up_w4, up_sg
         else:
             gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
             up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")

@@ -156,7 +156,7 @@ def _load_jsonl_windows(
     jsonl_paths: list[str],
     max_turns: int = 24,
     window_turns: int = 4,
-    max_scan_per_file: int = 600,
+    max_scan_per_file: int = 1000,
 ) -> list[list[dict]]:
     """Select balanced multi-turn windows covering both reasoning and action turns."""
     per_file_records: list[list[dict]] = []
@@ -241,6 +241,44 @@ def _load_jsonl_windows(
     return windows
 
 
+def _build_token_weights(
+    token_ids: list[int],
+    image_pad_id: int,
+    thought_start_id: int | None,
+    thought_end_id: int | None,
+    action_start_id: int | None,
+    text_weight: float,
+    thought_weight: float,
+    device: str,
+) -> torch.Tensor:
+    """Balance Hessian token weights so vision patches don't drown out reasoning/action tokens."""
+    n = len(token_ids)
+    w = [1.0] * n
+    in_thought = False
+    for j, tid in enumerate(token_ids):
+        if tid == image_pad_id:
+            w[j] = 1.0
+            continue
+        if thought_start_id is not None and tid == thought_start_id:
+            in_thought = True
+            w[j] = thought_weight
+            if j > 0 and token_ids[j - 1] != image_pad_id:
+                w[j - 1] = thought_weight
+            continue
+        if in_thought:
+            w[j] = thought_weight
+            if thought_end_id is not None and tid == thought_end_id:
+                in_thought = False
+            continue
+        if action_start_id is not None and tid == action_start_id:
+            w[j] = thought_weight
+            if j > 0 and token_ids[j - 1] != image_pad_id:
+                w[j - 1] = thought_weight
+            continue
+        w[j] = text_weight
+    return torch.tensor(w, dtype=torch.float32, device=device)
+
+
 @torch.inference_mode()
 def main() -> int:
     parser = argparse.ArgumentParser(description="Stream-calibrate SmoothQuant + MSE stats for W4_MLP.")
@@ -255,13 +293,34 @@ def main() -> int:
     )
     parser.add_argument("--max-turns", type=int, default=24, help="Max total turns to sample from --calib-jsonl (default: 24).")
     parser.add_argument("--window-turns", type=int, default=4, help="Consecutive turns per multi-turn calibration window (default: 4).")
-    parser.add_argument("--alpha", type=float, default=0.35, help="Default SmoothQuant migration strength (default: 0.35).")
-    parser.add_argument("--alpha-gateup", type=float, default=None, help="SmoothQuant alpha for gate/up (defaults to --alpha).")
-    parser.add_argument("--alpha-down", type=float, default=None, help="SmoothQuant alpha for down_proj (defaults to --alpha).")
+    parser.add_argument("--alpha", type=float, default=0.35, help="Default channel-migration strength (default: 0.35).")
+    parser.add_argument("--alpha-gateup", type=float, default=None, help="Migration alpha for gate/up (defaults to --alpha).")
+    parser.add_argument("--alpha-down", type=float, default=None, help="Migration alpha for down_proj (defaults to --alpha).")
+    parser.add_argument(
+        "--scale-mode",
+        choices=("awq", "smoothquant"),
+        default="awq",
+        help="Channel scaling formula: 'awq' (x_rms^alpha, best for W4+GPTQ) or 'smoothquant' (x_max^a / w_max^(1-a)).",
+    )
+    parser.add_argument(
+        "--gptq",
+        action="store_true",
+        help="Run offline SmoothQuant/AWQ + block-128 GPTQ (actorder=False) and save pre-packed W4-g128 weights.",
+    )
+    parser.add_argument("--damp", type=float, default=0.05, help="Relative Hessian diagonal damping for gate/up GPTQ (default: 0.05).")
+    parser.add_argument("--damp-down", type=float, default=None, help="Relative Hessian diagonal damping for down_proj GPTQ (defaults to --damp).")
+    parser.add_argument("--text-weight", type=float, default=12.0, help="Hessian weight multiplier for non-image text/action tokens (default: 12.0).")
+    parser.add_argument("--thought-weight", type=float, default=32.0, help="Hessian weight multiplier for reasoning & trigger tokens (default: 32.0).")
+    parser.add_argument(
+        "--no-prop",
+        action="store_true",
+        help="Propagate exact BF16 MLP outputs between layers during --gptq instead of quantized outputs.",
+    )
     args = parser.parse_args()
 
     alpha_gateup = float(args.alpha if args.alpha_gateup is None else args.alpha_gateup)
     alpha_down = float(args.alpha if args.alpha_down is None else args.alpha_down)
+    damp_down = float(args.damp if args.damp_down is None else args.damp_down)
 
     model_path = str(Path(args.model_path).resolve())
     out_path = Path(args.output).resolve()
@@ -274,9 +333,12 @@ def main() -> int:
     from transformers import AutoProcessor
     import sash.engine as eng
     from sash.kernels.kernels import fused_qk_norm_rope_prefill, gdn_prefill_preprocess
+    from sash.kernels.w4_mlp import compute_awq_scale, compute_smooth_scale, gptq_quant_w4_g128, unpack_w4_g128
 
     t0 = time.time()
     dev = "cuda"
+    if torch.cuda.is_available():
+        torch.cuda.set_per_process_memory_fraction(0.90)
     processor = AutoProcessor.from_pretrained(model_path)
     sys_prompt = "You are a real-time gameplay agent observing game frames and outputting precise keyboard/mouse actions."
     sd = eng._Checkpoint(model_path)
@@ -286,6 +348,11 @@ def main() -> int:
 
     xs: list[torch.Tensor] = []
     ropes: list[tuple[torch.Tensor, torch.Tensor]] = []
+    tok_weights: list[torch.Tensor] = []
+    tok_is_txt: list[torch.Tensor] = []
+    thought_start_id = processor.tokenizer.convert_tokens_to_ids("<|thought_start|>")
+    thought_end_id = processor.tokenizer.convert_tokens_to_ids("<|thought_end|>")
+    action_start_id = processor.tokenizer.convert_tokens_to_ids("<|action_start|>")
     if args.calib_jsonl:
         windows = _load_jsonl_windows(
             args.calib_jsonl,
@@ -334,7 +401,8 @@ def main() -> int:
             thw_all._cpu_grid = thw_cpu.tolist()
 
             gpu_ids = ids.to(dev)
-            gpu_ids._cpu_token_ids = ids[0].tolist()
+            cpu_toks = ids[0].tolist()
+            gpu_ids._cpu_token_ids = cpu_toks
             gpu_ids._n_image_tok = sum(n_img_list)
 
             x = F.embedding(ids, embed_cpu).to(dev)
@@ -343,6 +411,12 @@ def main() -> int:
             rc, rs = eng.build_rope_mrope(pos_ids)
             xs.append(x)
             ropes.append((rc, rs))
+            tw = _build_token_weights(
+                cpu_toks, eng.st.IMAGE_PAD_ID, thought_start_id, thought_end_id, action_start_id,
+                args.text_weight, args.thought_weight, dev,
+            )
+            tok_weights.append(tw)
+            tok_is_txt.append(torch.tensor([tid != eng.st.IMAGE_PAD_ID for tid in cpu_toks], dtype=torch.bool, device=dev))
             w_thought = sum(1 for r in win if "<|thought_start|>" in r["raw_output"])
             print(f"  window {idx}: turns={len(win)} (thought={w_thought}), tokens={x.shape[1]}, vis={vis_all.shape[0]}", flush=True)
     else:
@@ -365,7 +439,8 @@ def main() -> int:
             p = int(pad_pos[0].item())
             ids = torch.cat([ids[:, :p], ids.new_full((1, n_img), eng.st.IMAGE_PAD_ID), ids[:, p + 1:]], dim=1)
             gpu_ids = ids.to(dev)
-            gpu_ids._cpu_token_ids = ids[0].tolist()
+            cpu_toks = ids[0].tolist()
+            gpu_ids._cpu_token_ids = cpu_toks
             gpu_ids._n_image_tok = n_img
 
             x = F.embedding(ids, embed_cpu).to(dev)
@@ -375,9 +450,21 @@ def main() -> int:
             rc, rs = eng.build_rope_mrope(pos_ids)
             xs.append(x)
             ropes.append((rc, rs))
+            tw = _build_token_weights(
+                cpu_toks, eng.st.IMAGE_PAD_ID, thought_start_id, thought_end_id, action_start_id,
+                args.text_weight, args.thought_weight, dev,
+            )
+            tok_weights.append(tw)
+            tok_is_txt.append(torch.tensor([tid != eng.st.IMAGE_PAD_ID for tid in cpu_toks], dtype=torch.bool, device=dev))
             print(f"  frame {idx}: tokens={x.shape[1]}, vis={vis.shape[0]}", flush=True)
 
-    print(f"[calib] total tokens across {len(xs)} sequence(s): {sum(x.shape[1] for x in xs)}", flush=True)
+    tot_w = sum(float(tw.sum().item()) for tw in tok_weights)
+    txt_w = sum(float(tw[m].sum().item()) for tw, m in zip(tok_weights, tok_is_txt))
+    print(
+        f"[calib] total tokens across {len(xs)} sequence(s): {sum(x.shape[1] for x in xs)} "
+        f"(weighted mass: text={100.0 * txt_w / max(tot_w, 1e-6):.1f}%, vis={100.0 * (tot_w - txt_w) / max(tot_w, 1e-6):.1f}%)",
+        flush=True,
+    )
 
     del vit, embed_cpu
     torch.cuda.empty_cache()
@@ -425,83 +512,238 @@ def main() -> int:
         h_sq_sum = torch.zeros(eng.INTER, dtype=torch.float32, device=dev)
         tot_tok = 0
 
-        for idx in range(len(xs)):
-            x = xs[idx]
-            B, T, D = x.shape
-            h1 = eng.gemma_norm(x, norm1)
+        if not args.gptq:
+            for idx in range(len(xs)):
+                x = xs[idx]
+                B, T, D = x.shape
+                h1 = eng.gemma_norm(x, norm1)
 
-            if i in eng.ATTN_LAYERS:
-                rc, rs = ropes[idx]
-                qkv = F.linear(h1, qkv_w)
-                v = qkv[..., (eng.Q_HEADS * 2 + eng.KV_HEADS) * eng.HEAD_DIM:].view(B, T, eng.KV_HEADS, eng.HEAD_DIM)
-                q, k, gate_a = fused_qk_norm_rope_prefill(
-                    qkv, qn, kn, rc[:, :ROT_HALF], rs[:, :ROT_HALF],
-                    Q_HEADS=eng.Q_HEADS, KV_HEADS=eng.KV_HEADS, HEAD_DIM=eng.HEAD_DIM, ROT_HALF=ROT_HALF,
-                )
-                q4 = q.view(B, T, eng.Q_HEADS, eng.HEAD_DIM).transpose(1, 2)
-                k4 = k.view(B, T, eng.KV_HEADS, eng.HEAD_DIM).transpose(1, 2)
-                v4 = v.transpose(1, 2)
-                ao = F.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=True)
-                ao = ao.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate_a.view(B, T, -1))
-                h_res = F.linear(ao.to(eng.DTYPE), o_w)
+                if i in eng.ATTN_LAYERS:
+                    rc, rs = ropes[idx]
+                    qkv = F.linear(h1, qkv_w)
+                    v = qkv[..., (eng.Q_HEADS * 2 + eng.KV_HEADS) * eng.HEAD_DIM:].view(B, T, eng.KV_HEADS, eng.HEAD_DIM)
+                    q, k, gate_a = fused_qk_norm_rope_prefill(
+                        qkv, qn, kn, rc[:, :ROT_HALF], rs[:, :ROT_HALF],
+                        Q_HEADS=eng.Q_HEADS, KV_HEADS=eng.KV_HEADS, HEAD_DIM=eng.HEAD_DIM, ROT_HALF=ROT_HALF,
+                    )
+                    q4 = q.view(B, T, eng.Q_HEADS, eng.HEAD_DIM).transpose(1, 2)
+                    k4 = k.view(B, T, eng.KV_HEADS, eng.HEAD_DIM).transpose(1, 2)
+                    v4 = v.transpose(1, 2)
+                    ao = F.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=True)
+                    ao = ao.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate_a.view(B, T, -1))
+                    h_res = F.linear(ao.to(eng.DTYPE), o_w)
+                else:
+                    out_in = F.linear(h1, in_w)
+                    qkv_g, z, b_g, a_g = out_in.split(list(in_split), dim=-1)
+                    qkv_conv = eng.causal_conv1d_fn(
+                        qkv_g.transpose(1, 2), conv_w, bias=None, activation="silu"
+                    ).transpose(1, 2)
+                    q_r, k_r, v_r = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+                    q_g, k_g, g_g, beta_g = gdn_prefill_preprocess(
+                        q_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
+                        k_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
+                        b_g, a_g, A_log, dt_bias, ratio=ratio,
+                    )
+                    o_g, _ = eng.chunk_gated_delta_rule(
+                        q_g, k_g, v_r.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM),
+                        g=g_g, beta=beta_g, use_qk_l2norm_in_kernel=False, output_final_state=False,
+                    )
+                    o_f = o_g.float()
+                    rms_inv = torch.rsqrt(o_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                    normed = (o_f * rms_inv).to(eng.DTYPE) * normw.view(1, 1, 1, -1)
+                    gated = (normed * F.silu(z.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM))).reshape(B, T, v_inner)
+                    h_res = F.linear(gated, out_w)
+
+                x = x + h_res
+                h2 = eng.gemma_norm(x, norm2)
+                h2_2d = h2.reshape(-1, D).float()
+                x_absmax = torch.maximum(x_absmax, h2_2d.abs().amax(dim=0))
+                x_sq_sum += h2_2d.pow(2).sum(dim=0)
+
+                gate = F.linear(h2, gate_w)
+                up = F.linear(h2, up_w)
+                act = (F.silu(gate.float()) * up.float()).to(eng.DTYPE)
+                act_2d = act.reshape(-1, eng.INTER).float()
+                h_absmax = torch.maximum(h_absmax, act_2d.abs().amax(dim=0))
+                h_sq_sum += act_2d.pow(2).sum(dim=0)
+                tot_tok += h2_2d.shape[0]
+
+                xs[idx] = x + F.linear(act, down_w)
+
+            calib[i] = {
+                "alpha": float(alpha_gateup),
+                "alpha_gateup": float(alpha_gateup),
+                "alpha_down": float(alpha_down),
+                "x_absmax": x_absmax.cpu(),
+                "x_sq_mean": (x_sq_sum / max(1, tot_tok)).cpu(),
+                "h_absmax": h_absmax.cpu(),
+                "h_sq_mean": (h_sq_sum / max(1, tot_tok)).cpu(),
+            }
+        else:
+            # Stage 2: Offline SmoothQuant + Block-128 GPTQ (actorder=False)
+            x_post_attn: list[torch.Tensor] = []
+            for idx in range(len(xs)):
+                x = xs[idx]
+                B, T, D = x.shape
+                h1 = eng.gemma_norm(x, norm1)
+
+                if i in eng.ATTN_LAYERS:
+                    rc, rs = ropes[idx]
+                    qkv = F.linear(h1, qkv_w)
+                    v = qkv[..., (eng.Q_HEADS * 2 + eng.KV_HEADS) * eng.HEAD_DIM:].view(B, T, eng.KV_HEADS, eng.HEAD_DIM)
+                    q, k, gate_a = fused_qk_norm_rope_prefill(
+                        qkv, qn, kn, rc[:, :ROT_HALF], rs[:, :ROT_HALF],
+                        Q_HEADS=eng.Q_HEADS, KV_HEADS=eng.KV_HEADS, HEAD_DIM=eng.HEAD_DIM, ROT_HALF=ROT_HALF,
+                    )
+                    q4 = q.view(B, T, eng.Q_HEADS, eng.HEAD_DIM).transpose(1, 2)
+                    k4 = k.view(B, T, eng.KV_HEADS, eng.HEAD_DIM).transpose(1, 2)
+                    v4 = v.transpose(1, 2)
+                    ao = F.scaled_dot_product_attention(q4, k4, v4, is_causal=True, enable_gqa=True)
+                    ao = ao.transpose(1, 2).reshape(B, T, -1) * torch.sigmoid(gate_a.view(B, T, -1))
+                    h_res = F.linear(ao.to(eng.DTYPE), o_w)
+                else:
+                    out_in = F.linear(h1, in_w)
+                    qkv_g, z, b_g, a_g = out_in.split(list(in_split), dim=-1)
+                    qkv_conv = eng.causal_conv1d_fn(
+                        qkv_g.transpose(1, 2), conv_w, bias=None, activation="silu"
+                    ).transpose(1, 2)
+                    q_r, k_r, v_r = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
+                    q_g, k_g, g_g, beta_g = gdn_prefill_preprocess(
+                        q_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
+                        k_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
+                        b_g, a_g, A_log, dt_bias, ratio=ratio,
+                    )
+                    o_g, _ = eng.chunk_gated_delta_rule(
+                        q_g, k_g, v_r.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM),
+                        g=g_g, beta=beta_g, use_qk_l2norm_in_kernel=False, output_final_state=False,
+                    )
+                    o_f = o_g.float()
+                    rms_inv = torch.rsqrt(o_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
+                    normed = (o_f * rms_inv).to(eng.DTYPE) * normw.view(1, 1, 1, -1)
+                    gated = (normed * F.silu(z.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM))).reshape(B, T, v_inner)
+                    h_res = F.linear(gated, out_w)
+
+                x_pa = x + h_res
+                x_post_attn.append(x_pa)
+                h2_orig = eng.gemma_norm(x_pa, norm2).reshape(-1, D).float()
+                x_absmax = torch.maximum(x_absmax, h2_orig.abs().amax(dim=0))
+                x_sq_sum += (h2_orig.pow(2) * tok_weights[idx][:, None]).sum(dim=0)
+                tot_tok += h2_orig.shape[0]
+
+            # 1) Channel scaling s1 -> absorb 1/s1 into norm2 -> H1 on exact post-absorption activations
+            if args.scale_mode == "awq":
+                x_rms = (x_sq_sum / max(tot_w, 1e-6)).sqrt()
+                s1 = compute_awq_scale(x_rms, alpha=alpha_gateup)
             else:
-                out_in = F.linear(h1, in_w)
-                qkv_g, z, b_g, a_g = out_in.split(list(in_split), dim=-1)
-                qkv_conv = eng.causal_conv1d_fn(
-                    qkv_g.transpose(1, 2), conv_w, bias=None, activation="silu"
-                ).transpose(1, 2)
-                q_r, k_r, v_r = qkv_conv.split([qk_inner, qk_inner, v_inner], dim=-1)
-                q_g, k_g, g_g, beta_g = gdn_prefill_preprocess(
-                    q_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
-                    k_r.reshape(B, T, eng.DN_KEY_HEADS, eng.DN_DIM),
-                    b_g, a_g, A_log, dt_bias, ratio=ratio,
-                )
-                o_g, _ = eng.chunk_gated_delta_rule(
-                    q_g, k_g, v_r.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM),
-                    g=g_g, beta=beta_g, use_qk_l2norm_in_kernel=False, output_final_state=False,
-                )
-                o_f = o_g.float()
-                rms_inv = torch.rsqrt(o_f.pow(2).mean(dim=-1, keepdim=True) + 1e-6)
-                normed = (o_f * rms_inv).to(eng.DTYPE) * normw.view(1, 1, 1, -1)
-                gated = (normed * F.silu(z.view(B, T, eng.DN_VAL_HEADS, eng.DN_DIM))).reshape(B, T, v_inner)
-                h_res = F.linear(gated, out_w)
+                w1_max = torch.maximum(gate_w.float().abs().amax(dim=0), up_w.float().abs().amax(dim=0))
+                s1 = compute_smooth_scale(x_absmax, w1_max, alpha=alpha_gateup)
+            norm2_s = ((1.0 + norm2.float()) / s1 - 1.0).to(eng.DTYPE)
 
-            x = x + h_res
-            h2 = eng.gemma_norm(x, norm2)
-            h2_2d = h2.reshape(-1, D).float()
-            x_absmax = torch.maximum(x_absmax, h2_2d.abs().amax(dim=0))
-            x_sq_sum += h2_2d.pow(2).sum(dim=0)
+            H1 = torch.zeros((eng.HIDDEN, eng.HIDDEN), dtype=torch.float64, device=dev)
+            h2_s_list: list[torch.Tensor] = []
+            for idx_w, x_pa in enumerate(x_post_attn):
+                h2_s = eng.gemma_norm(x_pa, norm2_s)
+                h2_s_list.append(h2_s)
+                sw = tok_weights[idx_w].sqrt().double()[:, None]
+                h2_f64 = h2_s.reshape(-1, eng.HIDDEN).double() * sw
+                H1.addmm_(h2_f64.T, h2_f64)
+            H1 /= max(tot_w, 1e-6)
 
-            gate = F.linear(h2, gate_w)
-            up = F.linear(h2, up_w)
-            act = (F.silu(gate.float()) * up.float()).to(eng.DTYPE)
-            act_2d = act.reshape(-1, eng.INTER).float()
-            h_absmax = torch.maximum(h_absmax, act_2d.abs().amax(dim=0))
-            h_sq_sum += act_2d.pow(2).sum(dim=0)
-            tot_tok += h2_2d.shape[0]
+            gu_w_s = torch.cat([gate_w.float() * s1[None, :], up_w.float() * s1[None, :]], dim=0)
+            gateup_w4, gateup_sg = gptq_quant_w4_g128(gu_w_s, H1, damp_perc=args.damp)
+            del H1, gu_w_s
 
-            xs[idx] = x + F.linear(act, down_w)
+            # 2) Compute down_proj input using ALREADY-QUANTIZED gate/up, then s2 absorption into up_sg
+            gate_w4, up_w4 = gateup_w4.chunk(2, dim=0)
+            gate_sg, up_sg = gateup_sg.chunk(2, dim=0)
+            gate_wq = unpack_w4_g128(gate_w4, gate_sg, dtype=eng.DTYPE)
+            up_wq = unpack_w4_g128(up_w4, up_sg, dtype=eng.DTYPE)
 
-        calib[i] = {
-            "alpha": float(alpha_gateup),
-            "alpha_gateup": float(alpha_gateup),
-            "alpha_down": float(alpha_down),
-            "x_absmax": x_absmax.cpu(),
-            "x_sq_mean": (x_sq_sum / max(1, tot_tok)).cpu(),
-            "h_absmax": h_absmax.cpu(),
-            "h_sq_mean": (h_sq_sum / max(1, tot_tok)).cpu(),
-        }
+            for idx_w, h2_s in enumerate(h2_s_list):
+                gate_q = F.linear(h2_s, gate_wq)
+                up_q = F.linear(h2_s, up_wq)
+                act_q = (F.silu(gate_q.float()) * up_q.float()).reshape(-1, eng.INTER)
+                h_absmax = torch.maximum(h_absmax, act_q.abs().amax(dim=0))
+                h_sq_sum += (act_q.pow(2) * tok_weights[idx_w][:, None]).sum(dim=0)
+            del up_wq
+
+            if args.scale_mode == "awq":
+                h_rms = (h_sq_sum / max(tot_w, 1e-6)).sqrt()
+                s2 = compute_awq_scale(h_rms, alpha=alpha_down)
+            else:
+                w2_max = down_w.float().abs().amax(dim=0)
+                s2 = compute_smooth_scale(h_absmax, w2_max, alpha=alpha_down)
+            up_sg_s = (up_sg.float() / s2[:, None]).to(eng.DTYPE)
+            gateup_sg = torch.cat([gate_sg, up_sg_s], dim=0).contiguous()
+            up_wq_s = unpack_w4_g128(up_w4, up_sg_s, dtype=eng.DTYPE)
+
+            prev_tf32 = torch.backends.cuda.matmul.allow_tf32
+            torch.backends.cuda.matmul.allow_tf32 = False
+            H2 = torch.zeros((eng.INTER, eng.INTER), dtype=torch.float32, device=dev)
+            for idx_w, h2_s in enumerate(h2_s_list):
+                gate_q = F.linear(h2_s, gate_wq)
+                up_q_s = F.linear(h2_s, up_wq_s)
+                sw = tok_weights[idx_w].sqrt()[:, None]
+                act_s = (F.silu(gate_q.float()) * up_q_s.float()).to(eng.DTYPE).reshape(-1, eng.INTER).float() * sw
+                H2.addmm_(act_s.T, act_s)
+            H2 /= max(tot_w, 1e-6)
+            torch.backends.cuda.matmul.allow_tf32 = prev_tf32
+
+            down_w4, down_sg = gptq_quant_w4_g128(down_w.float() * s2[None, :], H2, damp_perc=damp_down)
+            del H2
+
+            # 3) Propagate quantized MLP output forward + measure vision & text cosine similarity
+            down_wq = unpack_w4_g128(down_w4, down_sg, dtype=eng.DTYPE)
+            cos_sum = 0.0
+            cos_txt = 0.0
+            for idx, (x_pa, h2_s) in enumerate(zip(x_post_attn, h2_s_list)):
+                gate_q = F.linear(h2_s, gate_wq)
+                up_q_s = F.linear(h2_s, up_wq_s)
+                act_s = (F.silu(gate_q.float()) * up_q_s.float()).to(eng.DTYPE)
+                y_q = F.linear(act_s, down_wq)
+                if idx == 0 or args.no_prop:
+                    h2_fp = eng.gemma_norm(x_pa, norm2)
+                    act_fp = (F.silu(F.linear(h2_fp, gate_w).float()) * F.linear(h2_fp, up_w).float()).to(eng.DTYPE)
+                    y_fp = F.linear(act_fp, down_w)
+                    if idx == 0:
+                        cos_sum = float(F.cosine_similarity(y_fp.float().flatten(), y_q.float().flatten(), dim=0).item())
+                        m_txt = tok_is_txt[idx]
+                        if m_txt.any():
+                            cos_txt = float(F.cosine_similarity(y_fp[0, m_txt].float().flatten(), y_q[0, m_txt].float().flatten(), dim=0).item())
+                xs[idx] = x_pa + (y_fp if args.no_prop else y_q)
+
+            calib[i] = {
+                "norm2": norm2_s.cpu(),
+                "gateup_w4": gateup_w4.cpu(),
+                "gateup_sg": gateup_sg.cpu(),
+                "down_w4": down_w4.cpu(),
+                "down_sg": down_sg.cpu(),
+            }
+            del x_post_attn, h2_s_list, gate_wq, up_wq_s, down_wq, gateup_w4, gateup_sg, down_w4, down_sg, norm2_s
+
         del norm1, norm2, gate_w, up_w, down_w
         if i in eng.ATTN_LAYERS:
             del qkv_w, o_w, qn, kn
         else:
             del conv_w, A_log, dt_bias, normw, in_w, out_w
         if (i + 1) % 8 == 0 or i == 0:
-            print(f"  layer {i+1:2d}/{eng.N_LAYERS} | peak VRAM={torch.cuda.max_memory_allocated()/1e9:.2f} GB | {time.time()-t0:.1f}s", flush=True)
+            extra = f" | cos_all={cos_sum:.5f} cos_txt={cos_txt:.5f}" if args.gptq else ""
+            print(f"  layer {i+1:2d}/{eng.N_LAYERS}{extra} | peak VRAM={torch.cuda.max_memory_allocated()/1e9:.2f} GB | {time.time()-t0:.1f}s", flush=True)
 
     sd.close()
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    torch.save(calib, out_path)
+    if args.gptq:
+        payload = {
+            "format": "w4_g128_prepacked_v1",
+            "alpha_gateup": float(alpha_gateup),
+            "alpha_down": float(alpha_down),
+            "damp": float(args.damp),
+            "group_size": 128,
+            "layers": calib,
+        }
+        torch.save(payload, out_path)
+    else:
+        torch.save(calib, out_path)
     print(f"[calib] saved {out_path} ({out_path.stat().st_size / 1e6:.2f} MB) in {time.time()-t0:.1f}s", flush=True)
     return 0
 

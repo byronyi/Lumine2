@@ -587,7 +587,13 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>CALIB_<wbr>PATH</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">可选的 W4_<wbr>MLP 3 帧 SmoothQuant + MSE 校准文件（.pt），直接吸收进 norm2 与 up_<wbr>proj 缩放因子，零运行时开销。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">可选的 W4_<wbr>MLP 校准或预打包 GPTQ 文件（.pt），缩放因子直接吸收进 norm2 与 up_<wbr>proj，零运行时开销。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP_<wbr>SKIP_<wbr>LAYERS</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">启用 W4_<wbr>MLP 时保留为 FP8 的 Transformer 层索引（逗号分隔，如 &#x27;4,5,6,7&#x27;）；留空表示全部 32 层均使用 W4。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>

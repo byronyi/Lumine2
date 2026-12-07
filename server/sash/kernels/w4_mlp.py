@@ -109,6 +109,145 @@ def compute_smooth_scale(
     return (x_m.pow(alpha) / w_m.pow(1.0 - alpha)).clamp(min=1e-2, max=1e2)
 
 
+@torch.no_grad()
+def compute_awq_scale(
+    x_rms: torch.Tensor,
+    alpha: float = 0.20,
+) -> torch.Tensor:
+    """Compute AWQ channel migration vector s = (x_rms / median(x_rms))^alpha.
+
+    Unlike SmoothQuant's 1/w_max^(1-alpha) factor, AWQ avoids amplifying small-weight
+    channels inside 128-column W4 groups while still smoothing activation outliers for
+    INT8 prefill and protecting salient channels for BF16 decode.
+    """
+    r = x_rms.float().clamp(min=1e-5)
+    med = r.median().clamp(min=1e-5)
+    return (r / med).pow(alpha).clamp(min=1e-2, max=1e2)
+
+
+@torch.no_grad()
+def unpack_w4_g128(
+    w_pack: torch.Tensor,
+    sg: torch.Tensor,
+    group_size: int = 128,
+    dtype: torch.dtype = torch.bfloat16,
+) -> torch.Tensor:
+    """Unpack split-half uint8 [N, K//2] + bf16 [N, K//128] back to dense [N, K]."""
+    N, half_k = w_pack.shape
+    K = half_k * 2
+    G = K // group_size
+    p = w_pack.view(N, G, group_size // 2)
+    lo = (p & 0x0F).to(torch.int8) - 8
+    hi = ((p >> 4) & 0x0F).to(torch.int8) - 8
+    q = torch.cat([lo, hi], dim=-1).float()
+    return (q * sg.float().unsqueeze(-1)).reshape(N, K).to(dtype)
+
+
+@torch.no_grad()
+def gptq_quant_w4_g128(
+    w: torch.Tensor,
+    hessian: torch.Tensor,
+    group_size: int = 128,
+    damp_perc: float = 0.01,
+    mse_ratios: tuple[float, ...] = (0.76, 0.80, 0.84, 0.88, 0.91, 0.94, 0.97, 1.00),
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Block-128 GPTQ (actorder=False) packing directly to SASH's split-half W4-g128 layout.
+
+    Uses exact contiguous group-128 alignment so runtime kernels incur zero permutation
+    or dequantization overhead. Scales are quantized to bfloat16 before intra-block error
+    propagation so GPTQ compensates for bf16 scale rounding as well.
+    """
+    N, K = w.shape
+    assert K % group_size == 0, f"K={K} must be divisible by group_size={group_size}"
+    assert hessian.shape == (K, K), f"Expected Hessian ({K}, {K}), got {tuple(hessian.shape)}"
+
+    dev = w.device
+    W = w.float().clone()
+    H = hessian.to(device=dev).clone()
+
+    h_diag = torch.diag(H).clone()
+    dead = h_diag <= 0
+    if dead.any():
+        H[dead, dead] = 1.0
+        W[:, dead] = 0.0
+    h_diag_f32 = h_diag.clamp(min=0.0).float()
+
+    diag_mean = float(torch.mean(torch.diag(H)).item())
+    damp = max(float(damp_perc) * diag_mean, 1e-8)
+    diag_idx = torch.arange(K, device=dev)
+
+    Hinv = None
+    for mult in (1.0, 2.0, 5.0, 10.0, 50.0):
+        H_d = H.clone()
+        H_d[diag_idx, diag_idx] += damp * mult
+        try:
+            L = torch.linalg.cholesky(H_d)
+            H_inv = torch.cholesky_inverse(L)
+            Hinv = torch.linalg.cholesky(H_inv, upper=True).float()
+            break
+        except RuntimeError:
+            continue
+    if Hinv is None:
+        # Final fallback in float64 with stronger damping
+        H64 = H.double()
+        H64[diag_idx, diag_idx] += damp * 100.0
+        L = torch.linalg.cholesky(H64)
+        H_inv = torch.cholesky_inverse(L)
+        Hinv = torch.linalg.cholesky(H_inv, upper=True).float()
+
+    G = K // group_size
+    half_g = group_size // 2
+    w_pack = torch.empty((N, K // 2), dtype=torch.uint8, device=dev)
+    sg = torch.empty((N, G), dtype=torch.bfloat16, device=dev)
+    Q_int = torch.empty((N, group_size), dtype=torch.int16, device=dev)
+    Err = torch.empty((N, group_size), dtype=torch.float32, device=dev)
+
+    for g in range(G):
+        i1 = g * group_size
+        i2 = i1 + group_size
+        W_blk = W[:, i1:i2].clone()
+        Hinv_blk = Hinv[i1:i2, i1:i2]
+
+        aw = h_diag_f32[i1:i2]
+        if float(aw.sum().item()) <= 0.0:
+            aw = torch.ones_like(aw)
+
+        amax = W_blk.abs().amax(dim=-1).clamp(min=1e-12)
+        best_err = torch.full((N,), float("inf"), dtype=torch.float32, device=dev)
+        best_sc = (amax / 7.0).to(torch.bfloat16)
+        for r in mse_ratios:
+            sc_bf16 = ((amax * r) / 7.0).to(torch.bfloat16)
+            sc_f = sc_bf16.float().clamp(min=1e-12)
+            q_try = torch.clamp(torch.round(W_blk / sc_f[:, None]), -8, 7)
+            diff = W_blk - q_try * sc_f[:, None]
+            err = (diff * diff * aw[None, :]).sum(dim=-1)
+            better = err < best_err
+            best_err = torch.where(better, err, best_err)
+            best_sc = torch.where(better, sc_bf16, best_sc)
+
+        sc_f = best_sc.float().clamp(min=1e-12)
+        inv_sc = 1.0 / sc_f
+        for j in range(group_size):
+            w_col = W_blk[:, j]
+            d = Hinv_blk[j, j]
+            q_j = torch.clamp(torch.round(w_col * inv_sc), -8, 7)
+            Q_int[:, j] = q_j.to(torch.int16)
+            err_j = (w_col - q_j * sc_f) / d
+            Err[:, j] = err_j
+            if j + 1 < group_size:
+                W_blk[:, j + 1 :] -= err_j[:, None] * Hinv_blk[j, j + 1 :][None, :]
+
+        if i2 < K:
+            W[:, i2:] -= Err @ Hinv[i1:i2, i2:]
+
+        lo = (Q_int[:, :half_g] + 8).to(torch.uint8)
+        hi = (Q_int[:, half_g:] + 8).to(torch.uint8)
+        w_pack[:, g * half_g : (g + 1) * half_g] = lo | (hi << 4)
+        sg[:, g] = best_sc
+
+    return w_pack.contiguous(), sg.contiguous()
+
+
 # ---------------------------------------------------------------------------
 # Dynamic per-token BF16 -> INT8 activation quantization kernel
 # ---------------------------------------------------------------------------
@@ -149,6 +288,132 @@ def quant_bf16_to_int8_row(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]
     _quant_bf16_to_int8_row_kernel[(M,)](
         x2d, out, scale, K, x2d.stride(0), x2d.stride(1),
         BLOCK_K=block_k, num_warps=4,
+    )
+    return out, scale
+
+
+# ---------------------------------------------------------------------------
+# Fused Prefill Quantization Kernels (eliminate standalone BF16->INT8 passes)
+# ---------------------------------------------------------------------------
+@triton.jit
+def _fused_add_gemma_rms_norm_int8_kernel(
+    X_ptr, R_ptr, W_ptr, Out_ptr, Scale_ptr,
+    stride_x_row, stride_r_row,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+    EPS: tl.constexpr,
+):
+    row = tl.program_id(0)
+    cols = tl.arange(0, BLOCK)
+    mask = cols < D
+    xp = X_ptr + row * stride_x_row + cols
+    x = tl.load(xp, mask=mask, other=0.0).to(tl.float32)
+    r = tl.load(R_ptr + row * stride_r_row + cols, mask=mask, other=0.0).to(tl.float32)
+    nx = (x + r).to(tl.bfloat16)
+    tl.store(xp, nx, mask=mask)
+    xf = nx.to(tl.float32)
+    rms_inv = tl.rsqrt(tl.sum(xf * xf) / D + EPS)
+    w = tl.load(W_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    normed = ((xf * rms_inv).to(tl.bfloat16) * (1.0 + w).to(tl.bfloat16)).to(tl.float32)
+    amax = tl.max(tl.abs(normed), axis=0)
+    scale = tl.maximum(amax / 127.0, 1e-12)
+    inv_scale = 1.0 / scale
+    tl.store(Scale_ptr + row, scale)
+    q = tl.extra.cuda.libdevice.rint(normed * inv_scale)
+    q = tl.clamp(q, -127.0, 127.0).to(tl.int8)
+    tl.store(Out_ptr + row * D + cols, q, mask=mask)
+
+
+def fused_add_gemma_rms_norm_int8(
+    x: torch.Tensor,
+    r: torch.Tensor,
+    w: torch.Tensor,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """In-place x += r followed by GemmaRMSNorm(x, w) + per-row symmetric INT8 quant.
+
+    Returns (x_i8 [M, D], scale [M]). Zero intermediate BF16 tensor allocation.
+    """
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    x2d = x.reshape(-1, D)
+    r2d = r.reshape(-1, D)
+    rows = x2d.shape[0]
+    if D <= 4096:
+        out = torch.empty((rows, D), dtype=torch.int8, device=x.device)
+        scale = torch.empty((rows,), dtype=torch.float32, device=x.device)
+        BLOCK = triton.next_power_of_2(D)
+        _fused_add_gemma_rms_norm_int8_kernel[(rows,)](
+            x2d, r2d, w, out, scale,
+            x2d.stride(0), r2d.stride(0),
+            D=D, BLOCK=BLOCK, EPS=eps,
+            num_warps=max(1, min(16, BLOCK // 64)),
+        )
+        return out, scale
+    x.add_(r)
+    xf = x.float()
+    rms_inv = torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)
+    normed = (xf * rms_inv).to(x.dtype) * (1.0 + w)
+    return quant_bf16_to_int8_row(normed)
+
+
+@triton.jit
+def _fused_silu_mul_int8_kernel(
+    GATE_ptr, UP_ptr, Out_ptr, Scale_ptr,
+    stride_g_row, stride_u_row,
+    D: tl.constexpr,
+    BLOCK: tl.constexpr,
+):
+    row = tl.program_id(0)
+    gp = GATE_ptr + row * stride_g_row
+    up = UP_ptr + row * stride_u_row
+
+    amax_vec = tl.zeros([BLOCK], dtype=tl.float32)
+    for off in range(0, D, BLOCK):
+        cols = off + tl.arange(0, BLOCK)
+        mask = cols < D
+        g = tl.load(gp + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up + cols, mask=mask, other=0.0).to(tl.float32)
+        act = (g / (1.0 + tl.exp(-g))) * u
+        amax_vec = tl.maximum(amax_vec, tl.abs(act))
+    amax = tl.max(amax_vec, axis=0)
+    scale = tl.maximum(amax / 127.0, 1e-12)
+    inv_scale = 1.0 / scale
+    tl.store(Scale_ptr + row, scale)
+
+    for off in range(0, D, BLOCK):
+        cols = off + tl.arange(0, BLOCK)
+        mask = cols < D
+        g = tl.load(gp + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(up + cols, mask=mask, other=0.0).to(tl.float32)
+        act = (g / (1.0 + tl.exp(-g))) * u
+        q = tl.extra.cuda.libdevice.rint(act * inv_scale)
+        q = tl.clamp(q, -127.0, 127.0).to(tl.int8)
+        tl.store(Out_ptr + row * D + cols, q, mask=mask)
+
+
+def fused_silu_mul_int8(
+    gate: torch.Tensor,
+    up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Fused silu(gate) * up + per-row symmetric INT8 quant.
+
+    Supports non-contiguous strided views (e.g. gate, up = gu.chunk(2, dim=-1)).
+    Returns (act_i8 [M, D], scale [M]).
+    """
+    orig_shape = gate.shape
+    D = orig_shape[-1]
+    gate2d = gate.reshape(-1, D)
+    up2d = up.reshape(-1, D)
+    rows = gate2d.shape[0]
+    out = torch.empty((rows, D), dtype=torch.int8, device=gate.device)
+    scale = torch.empty((rows,), dtype=torch.float32, device=gate.device)
+    BLOCK = 2048 if D > 4096 else triton.next_power_of_2(D)
+    _fused_silu_mul_int8_kernel[(rows,)](
+        gate2d, up2d, out, scale,
+        gate2d.stride(0), up2d.stride(0),
+        D=D, BLOCK=BLOCK,
+        num_warps=8 if BLOCK >= 2048 else 4,
     )
     return out, scale
 
@@ -313,6 +578,7 @@ def w4a8_qqq_gemm_prequant(
     N = w_pack.shape[0]
     out = torch.empty((M, N), dtype=torch.bfloat16, device=x_i8.device)
     bm, bn = 64, 128
+    nw = 8 if _get_sm_count(x_i8.device) >= 96 else 4
     grid = (triton.cdiv(M, bm) * triton.cdiv(N, bn),)
     _w4a8_qqq_gemm_kernel[grid](
         x_i8, w_pack, sa_i8, sg, out, M, N, K,
@@ -321,7 +587,7 @@ def w4a8_qqq_gemm_prequant(
         sg.stride(0), sg.stride(1),
         out.stride(0), out.stride(1),
         BM=bm, BN=bn, BK=128, GROUP_M=8,
-        num_warps=4, num_stages=3,
+        num_warps=nw, num_stages=3,
     )
     if orig_prefix_shape is not None:
         return out.reshape(*orig_prefix_shape, N)

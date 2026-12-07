@@ -4,13 +4,20 @@ from __future__ import annotations
 import pytest
 import torch
 
+from sash.kernels.kernels import fused_add_gemma_rms_norm, fused_silu_mul_bf16
 from sash.kernels.w4_mlp import (
+    compute_awq_scale,
     compute_smooth_scale,
+    fused_add_gemma_rms_norm_int8,
+    fused_silu_mul_int8,
+    gptq_quant_w4_g128,
     pack_w4_g128,
     quant_bf16_to_int8_row,
+    unpack_w4_g128,
     w4a16_decode_gemm,
     w4a8_fp8_gemm,
     w4a8_qqq_gemm,
+    w4a8_qqq_gemm_prequant,
 )
 
 
@@ -162,3 +169,73 @@ def test_zero_overhead_smoothquant_absorption_mlp():
     # 2-stage W4 SwiGLU theoretical ceiling is ~0.993^2 ~= 0.986
     assert cos_sq > 0.984, f"Expected absorbed SmoothQuant cos > 0.984, got {cos_sq:.5f} (RTN={cos_rtn:.5f})"
     assert cos_sq > cos_rtn + 0.015, f"Expected SmoothQuant ({cos_sq:.5f}) >> RTN ({cos_rtn:.5f})"
+
+
+@pytest.mark.parametrize("M", [17, 128, 890])
+def test_fused_add_gemma_rms_norm_int8_parity(M):
+    torch.manual_seed(11)
+    dev = torch.device("cuda")
+    x1 = torch.randn(1, M, 4096, dtype=torch.bfloat16, device=dev)
+    x2 = x1.clone()
+    r = torch.randn_like(x1)
+    w = torch.randn(4096, dtype=torch.bfloat16, device=dev) * 0.2
+
+    h2_ref = fused_add_gemma_rms_norm(x1, r, w)
+    q_ref, s_ref = quant_bf16_to_int8_row(h2_ref)
+    q_fus, s_fus = fused_add_gemma_rms_norm_int8(x2, r, w)
+
+    assert torch.equal(x1, x2), "In-place residual add must match fused_add_gemma_rms_norm"
+    assert torch.allclose(s_ref, s_fus, rtol=1e-5, atol=1e-6)
+    assert (q_ref.int() - q_fus.int()).abs().max().item() <= 1
+    assert _cos(q_ref.float() * s_ref[:, None], q_fus.float() * s_fus[:, None]) > 0.99999
+
+
+@pytest.mark.parametrize("M,D", [(17, 6144), (128, 12288), (890, 12288)])
+def test_fused_silu_mul_int8_parity(M, D):
+    torch.manual_seed(12)
+    dev = torch.device("cuda")
+    # Chunked non-contiguous view matching engine's gateup_proj.chunk(2, dim=-1)
+    gu = torch.randn(1, M, 2 * D, dtype=torch.bfloat16, device=dev)
+    g, u = gu.chunk(2, dim=-1)
+    act_ref = fused_silu_mul_bf16(g, u)
+    q_ref, s_ref = quant_bf16_to_int8_row(act_ref)
+    q_fus, s_fus = fused_silu_mul_int8(g, u)
+
+    assert q_fus.shape == (M, D) and q_fus.dtype == torch.int8
+    assert s_fus.shape == (M,) and s_fus.dtype == torch.float32
+    assert _cos(q_ref.float() * s_ref[:, None], q_fus.float() * s_fus[:, None]) > 0.9999
+
+    # End-to-end prequant GEMM parity
+    w_down = torch.randn(4096, D, dtype=torch.bfloat16, device=dev) * (D ** -0.5)
+    wp, sg = pack_w4_g128(w_down)
+    y_unfused = w4a8_qqq_gemm(act_ref, wp, sg)
+    y_fused = w4a8_qqq_gemm_prequant(q_fus, s_fus, wp, sg, orig_prefix_shape=(1, M))
+    assert y_fused.shape == (1, M, 4096)
+    assert _cos(y_unfused, y_fused) > 0.9998
+
+
+def test_gptq_quant_w4_g128_beats_rtn_on_correlated_activations():
+    torch.manual_seed(13)
+    dev = torch.device("cuda")
+    N, K, M = 1024, 512, 4096
+    proj = torch.randn(K, K, device=dev) / (K ** 0.5)
+    X = torch.randn(M, K, device=dev) @ proj + 0.15 * torch.randn(M, K, device=dev)
+    W = torch.randn(N, K, device=dev) * 0.05
+    H = (X.double().T @ X.double()) / M
+
+    wp_rtn, sg_rtn = pack_w4_g128(W.bfloat16(), act_sq=torch.diag(H).float())
+    wq_rtn = unpack_w4_g128(wp_rtn, sg_rtn, dtype=torch.float32)
+
+    wp_gptq, sg_gptq = gptq_quant_w4_g128(W, H, damp_perc=0.01)
+    wq_gptq = unpack_w4_g128(wp_gptq, sg_gptq, dtype=torch.float32)
+
+    Y = X @ W.T
+    mse_rtn = (Y - X @ wq_rtn.T).pow(2).mean().item()
+    mse_gptq = (Y - X @ wq_gptq.T).pow(2).mean().item()
+    assert mse_gptq < mse_rtn * 0.70, f"Expected GPTQ MSE ({mse_gptq:.6f}) << RTN ({mse_rtn:.6f})"
+
+    # Verify AWQ scale is monotonic and bounded
+    rms = torch.tensor([0.01, 0.1, 1.0, 10.0, 100.0], device=dev)
+    s = compute_awq_scale(rms, alpha=0.25)
+    assert (s[1:] >= s[:-1]).all()
+    assert s.min() >= 1e-2 and s.max() <= 1e2
