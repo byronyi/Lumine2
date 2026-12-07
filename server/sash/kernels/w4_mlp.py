@@ -368,15 +368,14 @@ def _fused_silu_mul_int8_kernel(
     gp = GATE_ptr + row * stride_g_row
     up = UP_ptr + row * stride_u_row
 
-    amax_vec = tl.zeros([BLOCK], dtype=tl.float32)
+    amax = 0.0
     for off in range(0, D, BLOCK):
         cols = off + tl.arange(0, BLOCK)
         mask = cols < D
         g = tl.load(gp + cols, mask=mask, other=0.0).to(tl.float32)
         u = tl.load(up + cols, mask=mask, other=0.0).to(tl.float32)
-        act = (g / (1.0 + tl.exp(-g))) * u
-        amax_vec = tl.maximum(amax_vec, tl.abs(act))
-    amax = tl.max(amax_vec, axis=0)
+        act = ((g * (1.0 / (1.0 + tl.exp(-g)))) * u).to(tl.bfloat16).to(tl.float32)
+        amax = tl.maximum(amax, tl.max(tl.abs(act), axis=0))
     scale = tl.maximum(amax / 127.0, 1e-12)
     inv_scale = 1.0 / scale
     tl.store(Scale_ptr + row, scale)
@@ -386,7 +385,7 @@ def _fused_silu_mul_int8_kernel(
         mask = cols < D
         g = tl.load(gp + cols, mask=mask, other=0.0).to(tl.float32)
         u = tl.load(up + cols, mask=mask, other=0.0).to(tl.float32)
-        act = (g / (1.0 + tl.exp(-g))) * u
+        act = ((g * (1.0 / (1.0 + tl.exp(-g)))) * u).to(tl.bfloat16).to(tl.float32)
         q = tl.extra.cuda.libdevice.rint(act * inv_scale)
         q = tl.clamp(q, -127.0, 127.0).to(tl.int8)
         tl.store(Out_ptr + row * D + cols, q, mask=mask)

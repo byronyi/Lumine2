@@ -203,7 +203,8 @@ def test_fused_silu_mul_int8_parity(M, D):
 
     assert q_fus.shape == (M, D) and q_fus.dtype == torch.int8
     assert s_fus.shape == (M,) and s_fus.dtype == torch.float32
-    assert _cos(q_ref.float() * s_ref[:, None], q_fus.float() * s_fus[:, None]) > 0.9999
+    assert torch.equal(s_ref, s_fus), "fused_silu_mul_int8 scales must be bit-exact with unfused bf16->int8"
+    assert torch.equal(q_ref, q_fus), "fused_silu_mul_int8 int8 outputs must be bit-exact with unfused bf16->int8"
 
     # End-to-end prequant GEMM parity
     w_down = torch.randn(4096, D, dtype=torch.bfloat16, device=dev) * (D ** -0.5)
@@ -211,7 +212,7 @@ def test_fused_silu_mul_int8_parity(M, D):
     y_unfused = w4a8_qqq_gemm(act_ref, wp, sg)
     y_fused = w4a8_qqq_gemm_prequant(q_fus, s_fus, wp, sg, orig_prefix_shape=(1, M))
     assert y_fused.shape == (1, M, 4096)
-    assert _cos(y_unfused, y_fused) > 0.9998
+    assert torch.equal(y_unfused, y_fused)
 
 
 def test_gptq_quant_w4_g128_beats_rtn_on_correlated_activations():
