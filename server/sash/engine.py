@@ -643,10 +643,11 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
             down_w = slice1(sd[lp + "mlp.down_proj.weight"]).to(DTYPE).to(DEVICE)
             layer_cal = w4_calib.get(i) if isinstance(w4_calib, dict) else None
             if layer_cal is not None:
-                alpha = float(layer_cal.get("alpha", 0.35))
+                alpha_gu = float(layer_cal.get("alpha_gateup", layer_cal.get("alpha", 0.35)))
+                alpha_dn = float(layer_cal.get("alpha_down", layer_cal.get("alpha", 0.35)))
                 x_max = layer_cal["x_absmax"].to(DEVICE)
                 w1_max = torch.maximum(gate_w.float().abs().amax(dim=0), up_w.float().abs().amax(dim=0))
-                s1 = compute_smooth_scale(x_max, w1_max, alpha=alpha)
+                s1 = compute_smooth_scale(x_max, w1_max, alpha=alpha_gu)
                 # Absorb 1/s1 into post_attention_layernorm (zero runtime overhead)
                 lw.norm2 = ((1.0 + lw.norm2.float()) / s1 - 1.0).to(DTYPE)
                 gate_w = (gate_w.float() * s1[None, :]).to(DTYPE)
@@ -658,7 +659,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
 
                 h_max = slice0(layer_cal["h_absmax"]).to(DEVICE)
                 w2_max = down_w.float().abs().amax(dim=0)
-                s2 = compute_smooth_scale(h_max, w2_max, alpha=alpha)
+                s2 = compute_smooth_scale(h_max, w2_max, alpha=alpha_dn)
                 # Absorb 1/s2 into up_proj per-row group scales (zero runtime overhead & zero quant loss)
                 up_sg = (up_sg.float() / s2[:, None]).to(DTYPE)
                 down_w = (down_w.float() * s2[None, :]).to(DTYPE)

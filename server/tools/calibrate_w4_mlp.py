@@ -15,7 +15,9 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import base64
 import copy
+import io
 import json
 import os
 import sys
@@ -132,14 +134,134 @@ def _load_vit_only(eng, sd, model_path: str, device: str):
     return w
 
 
+def _decode_b64_image(b64_str: str) -> Image.Image:
+    if "," in b64_str[:64] and b64_str.startswith("data:"):
+        b64_str = b64_str.split(",", 1)[1]
+    return Image.open(io.BytesIO(base64.b64decode(b64_str))).convert("RGB")
+
+
+def _extract_system_prompt(rec: dict, default_prompt: str) -> str:
+    sm = rec.get("system_message")
+    if isinstance(sm, dict) and sm.get("content"):
+        return str(sm["content"])
+    if isinstance(sm, str) and sm.strip():
+        return sm
+    instr = rec.get("instruction")
+    if isinstance(instr, str) and instr.strip():
+        return f"{default_prompt}\n当前任务：{instr.strip()}"
+    return default_prompt
+
+
+def _load_jsonl_windows(
+    jsonl_paths: list[str],
+    max_turns: int = 24,
+    window_turns: int = 4,
+    max_scan_per_file: int = 600,
+) -> list[list[dict]]:
+    """Select balanced multi-turn windows covering both reasoning and action turns."""
+    per_file_records: list[list[dict]] = []
+    for path in jsonl_paths:
+        recs: list[dict] = []
+        with open(path, encoding="utf-8") as f:
+            for line in f:
+                line = line.strip()
+                if not line:
+                    continue
+                try:
+                    r = json.loads(line)
+                except json.JSONDecodeError:
+                    continue
+                if not r.get("processed_frame") or not r.get("raw_output"):
+                    continue
+                recs.append(r)
+                if len(recs) >= max_scan_per_file:
+                    break
+        if recs:
+            per_file_records.append(recs)
+
+    if not per_file_records:
+        raise RuntimeError(f"No valid (processed_frame, raw_output) records found in {jsonl_paths}")
+
+    w = max(1, int(window_turns))
+    n_files = len(per_file_records)
+    budget_per_file = [max(w, max_turns // n_files) for _ in range(n_files)]
+    budget_per_file[0] += max(0, max_turns - sum(budget_per_file))
+
+    windows: list[list[dict]] = []
+    total_turns = 0
+    for recs, budget in zip(per_file_records, budget_per_file):
+        n = len(recs)
+        used = [False] * n
+        thought_idxs = [idx for idx, r in enumerate(recs) if "<|thought_start|>" in r["raw_output"]]
+        file_windows: list[list[dict]] = []
+        file_turns = 0
+
+        # Prioritize windows anchored around reasoning turns so calibration sees
+        # multi-turn gameplay context -> spontaneous <|thought_start|> -> Chinese prose -> action.
+        max_thought_windows = max(1, (budget // w + 1) // 2 + 1)
+        if thought_idxs:
+            if len(thought_idxs) > max_thought_windows:
+                pick = np.linspace(0, len(thought_idxs) - 1, max_thought_windows, dtype=int).tolist()
+                chosen_thoughts = [thought_idxs[k] for k in pick]
+            else:
+                chosen_thoughts = thought_idxs
+            for ti in chosen_thoughts:
+                if file_turns >= budget:
+                    break
+                start = max(0, min(ti - max(0, w - 2), n - w))
+                end = min(n, start + w)
+                if any(used[start:end]):
+                    continue
+                for k in range(start, end):
+                    used[k] = True
+                file_windows.append(recs[start:end])
+                file_turns += end - start
+
+        # Fill remaining turn budget with evenly spaced windows across the trajectory.
+        rem_slots = max(0, (budget - file_turns) // w)
+        if rem_slots > 0 and n >= w:
+            candidates = [s for s in range(0, n - w + 1, w) if not any(used[s : s + w])]
+            if candidates:
+                if len(candidates) > rem_slots:
+                    pick = np.linspace(0, len(candidates) - 1, rem_slots, dtype=int).tolist()
+                    chosen_starts = [candidates[k] for k in pick]
+                else:
+                    chosen_starts = candidates
+                for s in chosen_starts:
+                    for k in range(s, s + w):
+                        used[k] = True
+                    file_windows.append(recs[s : s + w])
+                    file_turns += w
+
+        windows.extend(file_windows)
+        total_turns += file_turns
+        if total_turns >= max_turns:
+            break
+
+    return windows
+
+
 @torch.inference_mode()
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Stream-calibrate 3-frame SmoothQuant + MSE stats for W4_MLP.")
+    parser = argparse.ArgumentParser(description="Stream-calibrate SmoothQuant + MSE stats for W4_MLP.")
     parser.add_argument("--model-path", required=True, help="Local Lumine2 checkpoint directory.")
     parser.add_argument("--output", required=True, help="Destination .pt calibration file.")
     parser.add_argument("--images", nargs="*", default=[], help="Optional list of 2-8 gameplay screenshots (JPEG/PNG).")
-    parser.add_argument("--alpha", type=float, default=0.35, help="SmoothQuant migration strength (default: 0.35).")
+    parser.add_argument(
+        "--calib-jsonl",
+        nargs="*",
+        default=[],
+        help="Optional held-out gameplay trajectory JSONL(s) with mixed action + reasoning turns.",
+    )
+    parser.add_argument("--max-turns", type=int, default=24, help="Max total turns to sample from --calib-jsonl (default: 24).")
+    parser.add_argument("--window-turns", type=int, default=4, help="Consecutive turns per multi-turn calibration window (default: 4).")
+    parser.add_argument("--alpha", type=float, default=0.35, help="Default SmoothQuant migration strength (default: 0.35).")
+    parser.add_argument("--alpha-gateup", type=float, default=None, help="SmoothQuant alpha for gate/up (defaults to --alpha).")
+    parser.add_argument("--alpha-down", type=float, default=None, help="SmoothQuant alpha for down_proj (defaults to --alpha).")
     args = parser.parse_args()
+
+    alpha_gateup = float(args.alpha if args.alpha_gateup is None else args.alpha_gateup)
+    alpha_down = float(args.alpha if args.alpha_down is None else args.alpha_down)
 
     model_path = str(Path(args.model_path).resolve())
     out_path = Path(args.output).resolve()
@@ -155,13 +277,6 @@ def main() -> int:
 
     t0 = time.time()
     dev = "cuda"
-    if args.images:
-        pil_frames = [Image.open(p).convert("RGB") for p in args.images]
-        print(f"[calib] loaded {len(pil_frames)} gameplay images from CLI", flush=True)
-    else:
-        pil_frames = _make_synthetic_frames(3)
-        print("[calib] no --images passed; using 3 synthetic 720p calibration frames", flush=True)
-
     processor = AutoProcessor.from_pretrained(model_path)
     sys_prompt = "You are a real-time gameplay agent observing game frames and outputting precise keyboard/mouse actions."
     sd = eng._Checkpoint(model_path)
@@ -171,29 +286,98 @@ def main() -> int:
 
     xs: list[torch.Tensor] = []
     ropes: list[tuple[torch.Tensor, torch.Tensor]] = []
-    for idx, img in enumerate(pil_frames):
-        msgs = [
-            {"role": "system", "content": sys_prompt},
-            {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "placeholder"}}]},
-        ]
-        text = processor.apply_chat_template(copy.deepcopy(msgs), tokenize=False, add_generation_prompt=False) + "<|im_start|>assistant\n"
-        ids = processor.tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
-        pv, thw, n_img = _preprocess_pil_image(img, processor, dev, eng.DTYPE)
-        pad_pos = (ids[0] == eng.st.IMAGE_PAD_ID).nonzero(as_tuple=True)[0]
-        p = int(pad_pos[0].item())
-        ids = torch.cat([ids[:, :p], ids.new_full((1, n_img), eng.st.IMAGE_PAD_ID), ids[:, p + 1:]], dim=1)
-        gpu_ids = ids.to(dev)
-        gpu_ids._cpu_token_ids = ids[0].tolist()
-        gpu_ids._n_image_tok = n_img
+    if args.calib_jsonl:
+        windows = _load_jsonl_windows(
+            args.calib_jsonl,
+            max_turns=args.max_turns,
+            window_turns=args.window_turns,
+        )
+        n_turns = sum(len(w) for w in windows)
+        n_thought = sum(1 for w in windows for r in w if "<|thought_start|>" in r["raw_output"])
+        print(
+            f"[calib] loaded {len(windows)} multi-turn windows ({n_turns} turns, {n_thought} reasoning) "
+            f"from {len(args.calib_jsonl)} JSONL(s)",
+            flush=True,
+        )
+        for idx, win in enumerate(windows):
+            msgs = [{"role": "system", "content": _extract_system_prompt(win[0], sys_prompt)}]
+            vis_list: list[torch.Tensor] = []
+            thw_cpu_list: list[torch.Tensor] = []
+            n_img_list: list[int] = []
+            for rec in win:
+                msgs.append({"role": "user", "content": [{"type": "image_url", "image_url": {"url": "placeholder"}}]})
+                msgs.append({"role": "assistant", "content": rec["raw_output"]})
+                img = _decode_b64_image(rec["processed_frame"])
+                pv, thw, n_img = _preprocess_pil_image(img, processor, dev, eng.DTYPE)
+                vis_list.append(eng.vit_forward(pv, thw, vit))
+                thw_cpu_list.append(thw.cpu())
+                n_img_list.append(n_img)
 
-        x = F.embedding(ids, embed_cpu).to(dev)
-        vis = eng.vit_forward(pv, thw, vit)
-        eng.insert_vision(x, gpu_ids, vis, eng.st.IMAGE_PAD_ID)
-        pos_ids = eng.compute_prefill_position_ids(gpu_ids, thw, 0)
-        rc, rs = eng.build_rope_mrope(pos_ids)
-        xs.append(x)
-        ropes.append((rc, rs))
-        print(f"  frame {idx}: tokens={x.shape[1]}, vis={vis.shape[0]}", flush=True)
+            text = processor.apply_chat_template(copy.deepcopy(msgs), tokenize=False, add_generation_prompt=False)
+            raw_ids = processor.tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
+            pad_positions = (raw_ids[0] == eng.st.IMAGE_PAD_ID).nonzero(as_tuple=True)[0].tolist()
+            assert len(pad_positions) == len(n_img_list), (
+                f"Expected {len(n_img_list)} image placeholders, got {len(pad_positions)}"
+            )
+            pieces = []
+            prev = 0
+            for pos, n_img in zip(pad_positions, n_img_list):
+                pieces.append(raw_ids[:, prev:pos])
+                pieces.append(raw_ids.new_full((1, n_img), eng.st.IMAGE_PAD_ID))
+                prev = pos + 1
+            pieces.append(raw_ids[:, prev:])
+            ids = torch.cat(pieces, dim=1)
+
+            vis_all = torch.cat(vis_list, dim=0)
+            thw_cpu = torch.cat(thw_cpu_list, dim=0)
+            thw_all = thw_cpu.to(dev)
+            thw_all._cpu_grid = thw_cpu.tolist()
+
+            gpu_ids = ids.to(dev)
+            gpu_ids._cpu_token_ids = ids[0].tolist()
+            gpu_ids._n_image_tok = sum(n_img_list)
+
+            x = F.embedding(ids, embed_cpu).to(dev)
+            eng.insert_vision(x, gpu_ids, vis_all, eng.st.IMAGE_PAD_ID)
+            pos_ids = eng.compute_prefill_position_ids(gpu_ids, thw_all, 0)
+            rc, rs = eng.build_rope_mrope(pos_ids)
+            xs.append(x)
+            ropes.append((rc, rs))
+            w_thought = sum(1 for r in win if "<|thought_start|>" in r["raw_output"])
+            print(f"  window {idx}: turns={len(win)} (thought={w_thought}), tokens={x.shape[1]}, vis={vis_all.shape[0]}", flush=True)
+    else:
+        if args.images:
+            pil_frames = [Image.open(p).convert("RGB") for p in args.images]
+            print(f"[calib] loaded {len(pil_frames)} gameplay images from CLI", flush=True)
+        else:
+            pil_frames = _make_synthetic_frames(3)
+            print("[calib] no --images passed; using 3 synthetic 720p calibration frames", flush=True)
+
+        for idx, img in enumerate(pil_frames):
+            msgs = [
+                {"role": "system", "content": sys_prompt},
+                {"role": "user", "content": [{"type": "image_url", "image_url": {"url": "placeholder"}}]},
+            ]
+            text = processor.apply_chat_template(copy.deepcopy(msgs), tokenize=False, add_generation_prompt=False) + "<|im_start|>assistant\n"
+            ids = processor.tokenizer(text, return_tensors="pt", add_special_tokens=False).input_ids
+            pv, thw, n_img = _preprocess_pil_image(img, processor, dev, eng.DTYPE)
+            pad_pos = (ids[0] == eng.st.IMAGE_PAD_ID).nonzero(as_tuple=True)[0]
+            p = int(pad_pos[0].item())
+            ids = torch.cat([ids[:, :p], ids.new_full((1, n_img), eng.st.IMAGE_PAD_ID), ids[:, p + 1:]], dim=1)
+            gpu_ids = ids.to(dev)
+            gpu_ids._cpu_token_ids = ids[0].tolist()
+            gpu_ids._n_image_tok = n_img
+
+            x = F.embedding(ids, embed_cpu).to(dev)
+            vis = eng.vit_forward(pv, thw, vit)
+            eng.insert_vision(x, gpu_ids, vis, eng.st.IMAGE_PAD_ID)
+            pos_ids = eng.compute_prefill_position_ids(gpu_ids, thw, 0)
+            rc, rs = eng.build_rope_mrope(pos_ids)
+            xs.append(x)
+            ropes.append((rc, rs))
+            print(f"  frame {idx}: tokens={x.shape[1]}, vis={vis.shape[0]}", flush=True)
+
+    print(f"[calib] total tokens across {len(xs)} sequence(s): {sum(x.shape[1] for x in xs)}", flush=True)
 
     del vit, embed_cpu
     torch.cuda.empty_cache()
@@ -299,7 +483,9 @@ def main() -> int:
             xs[idx] = x + F.linear(act, down_w)
 
         calib[i] = {
-            "alpha": float(args.alpha),
+            "alpha": float(alpha_gateup),
+            "alpha_gateup": float(alpha_gateup),
+            "alpha_down": float(alpha_down),
             "x_absmax": x_absmax.cpu(),
             "x_sq_mean": (x_sq_sum / max(1, tot_tok)).cpu(),
             "h_absmax": h_absmax.cpu(),
