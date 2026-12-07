@@ -577,6 +577,24 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Keep embed_<wbr>tokens in zero-copy pinned host RAM (via cudaHostGetDevicePointer) to save ~2 GB VRAM; CUDA-graph compatible. <em>(advanced)</em></td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">qqq</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8_<wbr>f16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8_<wbr>f32</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Quantize transformer MLP weights (gate/<wbr>up/<wbr>down) to 4-bit group-128 with W4A16 decode and W4A8 prefill (off, qqq, fp8_<wbr>f16, fp8_<wbr>f32). Recommended: qqq with W4_<wbr>CALIB_<wbr>PATH. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>CALIB_<wbr>PATH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Optional 3-frame SmoothQuant + MSE calibration file (.pt) for W4_<wbr>MLP; absorbed into norm2 and up_<wbr>proj scales with zero runtime overhead. <em>(advanced)</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Quantize lm_<wbr>head to 4-bit group-128 (saves ~500 MB VRAM on 8 GB GPUs; requires PHASE_<wbr>ADAPTIVE_<wbr>DRAFT=0, MTP_<wbr>ACTION_<wbr>GRAMMAR=0, GRAMMAR_<wbr>SPARSE_<wbr>HEAD=0). <em>(advanced)</em></td>
+    </tr>
   </tbody>
 </table>
 

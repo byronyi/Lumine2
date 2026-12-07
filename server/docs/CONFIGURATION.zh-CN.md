@@ -577,6 +577,24 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 embed_<wbr>tokens 驻留在零拷贝锁页主机内存中（通过 cudaHostGetDevicePointer），可节省约 2 GB 显存且兼容 CUDA Graph。 <em>（高级）</em></td>
     </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code> | <code style="white-space: normal; overflow-wrap: anywhere;">qqq</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8_<wbr>f16</code> | <code style="white-space: normal; overflow-wrap: anywhere;">fp8_<wbr>f32</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">off</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 Transformer MLP 权重（gate/<wbr>up/<wbr>down）量化为 4-bit group-128，解码走 W4A16、预填充走 W4A8（可选 off、qqq、fp8_<wbr>f16、fp8_<wbr>f32）。推荐使用 qqq 并配合 W4_<wbr>CALIB_<wbr>PATH。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>CALIB_<wbr>PATH</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">可选的 W4_<wbr>MLP 3 帧 SmoothQuant + MSE 校准文件（.pt），直接吸收进 norm2 与 up_<wbr>proj 缩放因子，零运行时开销。 <em>（高级）</em></td>
+    </tr>
+    <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">将 lm_<wbr>head 量化为 4-bit group-128（在 8 GB GPU 上额外节省约 500 MB 显存；需配合 PHASE_<wbr>ADAPTIVE_<wbr>DRAFT=0、MTP_<wbr>ACTION_<wbr>GRAMMAR=0、GRAMMAR_<wbr>SPARSE_<wbr>HEAD=0）。 <em>（高级）</em></td>
+    </tr>
   </tbody>
 </table>
 

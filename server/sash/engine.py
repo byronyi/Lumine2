@@ -63,6 +63,13 @@ from sash.kernels.tp2_p2p import (
     vit_fc1_slice,
 )
 from sash.kernels.vit_fp8 import vit_blocks_forward_fp8
+from sash.kernels.w4_mlp import (
+    compute_smooth_scale,
+    pack_w4_g128,
+    w4a16_decode_gemm,
+    w4a8_fp8_gemm,
+    w4a8_qqq_gemm,
+)
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
 if not MODEL_PATH:
@@ -569,18 +576,55 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         w.embed = t("model.language_model.embed_tokens.weight")
     w.norm   = t("model.language_model.norm.weight")
     lm_key   = "lm_head.weight" if "lm_head.weight" in sd else "model.language_model.embed_tokens.weight"
-    lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
-    if tp_size == 2:
-        v_half = VOCAB // 2
-        w.lm_fp8 = lm_fp8_full[tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
-        w.lm_s   = lm_s_full[:, tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
-        if config.get_bool("ACTION_GRAMMAR") and config.get_bool("GRAMMAR_SPARSE_HEAD"):
-            w._lm_fp8_cpu = lm_fp8_full.cpu()
-            w._lm_s_cpu = lm_s_full.cpu()
+    w4_mlp_mode = (config.get_str("W4_MLP") or "off").strip().lower()
+    w4_lm_head = config.get_bool("W4_LM_HEAD")
+    w4_calib_path = config.get_str("W4_CALIB_PATH") or ""
+    w4_calib = None
+    if w4_mlp_mode != "off" and w4_calib_path and Path(w4_calib_path).exists():
+        w4_calib = torch.load(w4_calib_path, map_location="cpu", weights_only=False)
+        print(f"[sash] loaded W4_MLP calibration from {w4_calib_path} (mode={w4_mlp_mode})", flush=True)
+    elif w4_mlp_mode != "off":
+        print(f"[sash] W4_MLP={w4_mlp_mode} (uncalibrated RTN)", flush=True)
+
+    w.lm_w4 = None
+    w.lm_sg = None
+    if w4_lm_head and tp_size == 1:
+        lm_cpu = sd[lm_key]
+        w.lm_w4, w.lm_sg = pack_w4_g128(lm_cpu, device=DEVICE)
+        w.lm_fp8 = None
+        w.lm_s = None
+        w.draft_ids = None
+        w.reason_draft_ids = None
+        w.reason_draft_lm_fp8 = None
+        w.reason_draft_lm_s = None
+        w.peer_reason_draft_ids = None
+        if not config.is_disabled(DRAFT_VOCAB_PATH):
+            p = Path(DRAFT_VOCAB_PATH)
+            if not p.is_absolute():
+                p = config.ROOT / p
+            if p.exists():
+                import json as _json
+                with open(p, encoding="utf-8") as _f:
+                    meta = _json.load(_f)
+                ids = meta["ids"]
+                idx_cpu = torch.tensor(ids, dtype=torch.long)
+                w.draft_ids = idx_cpu.to(DEVICE)
+                w.draft_lm_fp8, w.draft_lm_s = fp8_quant_w(lm_cpu[idx_cpu].to(DTYPE).to(DEVICE))
+        del lm_cpu
+        print(f"[sash] lm_head quantized to W4-g128 ({(w.lm_w4.nbytes + w.lm_sg.nbytes)/1e6:.1f} MB)", flush=True)
     else:
-        w.lm_fp8, w.lm_s = lm_fp8_full, lm_s_full
-    _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
-    del lm_fp8_full, lm_s_full
+        lm_fp8_full, lm_s_full = fp8_quant_w(sd[lm_key].to(DTYPE).to(DEVICE))
+        if tp_size == 2:
+            v_half = VOCAB // 2
+            w.lm_fp8 = lm_fp8_full[tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
+            w.lm_s   = lm_s_full[:, tp_rank * v_half : (tp_rank + 1) * v_half].contiguous()
+            if config.get_bool("ACTION_GRAMMAR") and config.get_bool("GRAMMAR_SPARSE_HEAD"):
+                w._lm_fp8_cpu = lm_fp8_full.cpu()
+                w._lm_s_cpu = lm_s_full.cpu()
+        else:
+            w.lm_fp8, w.lm_s = lm_fp8_full, lm_s_full
+        _load_draft_head(w, lm_fp8_full, lm_s_full, tp_rank=tp_rank, tp_size=tp_size)
+        del lm_fp8_full, lm_s_full
 
     w.layers = []
     for i in range(N_LAYERS):
@@ -588,11 +632,52 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         lw = W()
         lw.norm1 = t(lp + "input_layernorm.weight")
         lw.norm2 = t(lp + "post_attention_layernorm.weight")
-        gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
-        up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
-        lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
-        lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
-        lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
+        lw.w4_mlp_mode = w4_mlp_mode
+        lw.gateup_w4 = None
+        lw.gateup_sg = None
+        lw.down_w4 = None
+        lw.down_sg = None
+        if w4_mlp_mode != "off":
+            gate_w = slice0(sd[lp + "mlp.gate_proj.weight"]).to(DTYPE).to(DEVICE)
+            up_w   = slice0(sd[lp + "mlp.up_proj.weight"]).to(DTYPE).to(DEVICE)
+            down_w = slice1(sd[lp + "mlp.down_proj.weight"]).to(DTYPE).to(DEVICE)
+            layer_cal = w4_calib.get(i) if isinstance(w4_calib, dict) else None
+            if layer_cal is not None:
+                alpha = float(layer_cal.get("alpha", 0.35))
+                x_max = layer_cal["x_absmax"].to(DEVICE)
+                w1_max = torch.maximum(gate_w.float().abs().amax(dim=0), up_w.float().abs().amax(dim=0))
+                s1 = compute_smooth_scale(x_max, w1_max, alpha=alpha)
+                # Absorb 1/s1 into post_attention_layernorm (zero runtime overhead)
+                lw.norm2 = ((1.0 + lw.norm2.float()) / s1 - 1.0).to(DTYPE)
+                gate_w = (gate_w.float() * s1[None, :]).to(DTYPE)
+                up_w   = (up_w.float() * s1[None, :]).to(DTYPE)
+                act_sq1 = layer_cal["x_sq_mean"].to(DEVICE).float() / (s1 * s1).clamp(min=1e-12)
+
+                gate_w4, gate_sg = pack_w4_g128(gate_w, act_sq=act_sq1)
+                up_w4,   up_sg   = pack_w4_g128(up_w,   act_sq=act_sq1)
+
+                h_max = slice0(layer_cal["h_absmax"]).to(DEVICE)
+                w2_max = down_w.float().abs().amax(dim=0)
+                s2 = compute_smooth_scale(h_max, w2_max, alpha=alpha)
+                # Absorb 1/s2 into up_proj per-row group scales (zero runtime overhead & zero quant loss)
+                up_sg = (up_sg.float() / s2[:, None]).to(DTYPE)
+                down_w = (down_w.float() * s2[None, :]).to(DTYPE)
+                act_sq2 = slice0(layer_cal["h_sq_mean"]).to(DEVICE).float() / (s2 * s2).clamp(min=1e-12)
+                lw.down_w4, lw.down_sg = pack_w4_g128(down_w, act_sq=act_sq2)
+            else:
+                gate_w4, gate_sg = pack_w4_g128(gate_w)
+                up_w4,   up_sg   = pack_w4_g128(up_w)
+                lw.down_w4, lw.down_sg = pack_w4_g128(down_w)
+            lw.gateup_w4 = torch.cat([gate_w4, up_w4], dim=0).contiguous()
+            lw.gateup_sg = torch.cat([gate_sg, up_sg], dim=0).contiguous()
+            lw.gateup_fp8 = lw.gateup_s = lw.down_fp8 = lw.down_s = None
+            del gate_w, up_w, down_w, gate_w4, gate_sg, up_w4, up_sg
+        else:
+            gate_fp8, gate_s = q_row_shard(lp + "mlp.gate_proj.weight")
+            up_fp8,   up_s   = q_row_shard(lp + "mlp.up_proj.weight")
+            lw.gateup_fp8 = torch.cat([gate_fp8, up_fp8], dim=0)
+            lw.gateup_s   = torch.cat([gate_s,   up_s  ], dim=1)
+            lw.down_fp8, lw.down_s = q_col_shard(lp + "mlp.down_proj.weight")
         if i in ATTN_LAYERS:
             ap = lp + "self_attn."
             q_fp8, q_s = q_row_shard(ap + "q_proj.weight")
@@ -710,6 +795,8 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
         w.vit = None
 
     sd.close(); gc.collect()
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
     return w
 
 # ── per-request state ─────────────────────────────────────────────────────────
@@ -800,8 +887,25 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
     else:
         h_fp8, sa = fused_add_rms_norm_fp8(x, prev_down, lw.norm1)
 
-    h_res = (attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled=True)
-             if i in ATTN_LAYERS else dn_prefill(h_fp8, sa, lw, ex, i, return_scaled=True))
+    use_w4_qqq = (getattr(lw, "gateup_w4", None) is not None and lw.w4_mlp_mode == "qqq")
+    h_res = (attn_prefill(h_fp8, sa, lw, ex, i, rope_cos, rope_sin, kv_start, return_scaled=not use_w4_qqq)
+             if i in ATTN_LAYERS else dn_prefill(h_fp8, sa, lw, ex, i, return_scaled=not use_w4_qqq))
+
+    if use_w4_qqq:
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(h_res)
+        h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
+        if M <= 4:
+            gate, up = w4a16_decode_gemm(h2, lw.gateup_w4, lw.gateup_sg).chunk(2, dim=-1)
+            act = fused_silu_mul_bf16(gate, up)
+            down = w4a16_decode_gemm(act, lw.down_w4, lw.down_sg)
+        else:
+            gate, up = w4a8_qqq_gemm(h2, lw.gateup_w4, lw.gateup_sg).chunk(2, dim=-1)
+            act = fused_silu_mul_bf16(gate, up)
+            down = w4a8_qqq_gemm(act, lw.down_w4, lw.down_sg)
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(down)
+        return (down, None, None) if defer_down else (x + down)
 
     if isinstance(h_res, tuple):
         if tp_ctx is not None:
@@ -812,6 +916,15 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
         if tp_ctx is not None:
             tp_ctx.allreduce_bf16_(h_res)
         h_fp8, sa = fused_add_rms_norm_fp8(x, h_res, lw.norm2)
+
+    if getattr(lw, "gateup_w4", None) is not None:
+        use_f16 = (lw.w4_mlp_mode == "fp8_f16")
+        gate, up = w4a8_fp8_gemm(h_fp8, sa, lw.gateup_w4, lw.gateup_sg, use_fp16_acc=use_f16).chunk(2, dim=-1)
+        act_fp8, sa2 = fused_silu_mul_fp8(gate, up)
+        down = w4a8_fp8_gemm(act_fp8, sa2, lw.down_w4, lw.down_sg, use_fp16_acc=use_f16)
+        if tp_ctx is not None:
+            tp_ctx.allreduce_bf16_(down)
+        return (down, None, None) if defer_down else (x + down)
 
     if _use_tens_f32_fp8(M, D, lw.gateup_fp8.shape[0]) and sa.numel() == M:
         gu_raw = _fp8_mm_raw(h_fp8.reshape(M, D), lw.gateup_fp8)
@@ -991,6 +1104,8 @@ def _prefill(input_ids, ex, req, pixel_values=None, grid_thw=None):
             return hidden_last, full
         tp_ctx.gather_vocab_half_bf16(half, 1, v_half)
         return hidden_last, None
+    if getattr(ex.w, "lm_w4", None) is not None:
+        return hidden_last, w4a16_decode_gemm(hidden_last, ex.w.lm_w4, ex.w.lm_sg)
     return hidden_last, fp8w_bf16a_gemm(hidden_last, ex.w.lm_fp8, ex.w.lm_s)  # [B, 1, VOCAB]
 
 # ── decode helpers ────────────────────────────────────────────────────────────
@@ -1049,9 +1164,14 @@ def layer_decode(x, prev_down, lw, ex, i, cos, sin):
     else:
         h = dn_decode_spec_t4(h, lw, ex, i)
     h2 = fused_add_gemma_rms_norm(x, h, lw.norm2)
-    gate, up = fp8w_bf16a_gemm(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
-    act = fused_silu_mul_bf16(gate, up)
-    down = fp8w_bf16a_gemm(act, lw.down_fp8, lw.down_s)
+    if getattr(lw, "gateup_w4", None) is not None:
+        gate, up = w4a16_decode_gemm(h2, lw.gateup_w4, lw.gateup_sg).chunk(2, dim=-1)
+        act = fused_silu_mul_bf16(gate, up)
+        down = w4a16_decode_gemm(act, lw.down_w4, lw.down_sg)
+    else:
+        gate, up = fp8w_bf16a_gemm(h2, lw.gateup_fp8, lw.gateup_s).chunk(2, dim=-1)
+        act = fused_silu_mul_bf16(gate, up)
+        down = fp8w_bf16a_gemm(act, lw.down_fp8, lw.down_s)
     if getattr(ex, "tp_ctx", None) is not None:
         ex.tp_ctx.allreduce_bf16_(down, channel="decode")
     return x, down  # return down un-added
@@ -1067,7 +1187,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    if not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
+    has_w4_mlp = bool(w.layers) and getattr(w.layers[0], "gateup_w4", None) is not None
+    if has_w4_mlp or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):
             x, down = layer_decode(x, down, lw, ex, i, cos, sin)
@@ -1220,6 +1341,8 @@ def _mtp_body(h, ex, cos, sin):
             return act, full
         tp_ctx.gather_vocab_half_bf16(half, act.shape[0] * act.shape[1], v_half)
         return act, half
+    if getattr(w, "lm_w4", None) is not None:
+        return act, w4a16_decode_gemm(act, w.lm_w4, w.lm_sg)
     return act, fp8w_bf16a_gemm(act, w.lm_fp8, w.lm_s)
 
 def _draft_sample(draft_logits, w):
@@ -1472,6 +1595,8 @@ def _target_head(hidden, ex):
             return full
         tp_ctx.gather_vocab_half_bf16(half, rows, v_half)
         return half
+    if getattr(ex.w, "lm_w4", None) is not None:
+        return w4a16_decode_gemm(hidden, ex.w.lm_w4, ex.w.lm_sg)
     return fp8w_bf16a_gemm(hidden, ex.w.lm_fp8, ex.w.lm_s)
 
 
