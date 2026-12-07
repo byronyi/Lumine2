@@ -65,10 +65,12 @@ from sash.kernels.tp2_p2p import (
 from sash.kernels.vit_fp8 import vit_blocks_forward_fp8
 from sash.kernels.w4_mlp import (
     compute_smooth_scale,
+    fused_add_gemma_rms_norm_int8,
+    fused_silu_mul_int8,
     pack_w4_g128,
     w4a16_decode_gemm,
     w4a8_fp8_gemm,
-    w4a8_qqq_gemm,
+    w4a8_qqq_gemm_prequant,
 )
 
 MODEL_PATH = config.get_str("MODEL_PATH") or ""
@@ -937,15 +939,20 @@ def _layer_prefill_step(x, prev_down, prev_sa, prev_sb, lw, ex, i, rope_cos, rop
     if use_w4_qqq:
         if tp_ctx is not None:
             tp_ctx.allreduce_bf16_(h_res)
-        h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
         if M <= 4:
+            h2 = fused_add_gemma_rms_norm(x, h_res, lw.norm2)
             gate, up = w4a16_decode_gemm(h2, lw.gateup_w4, lw.gateup_sg).chunk(2, dim=-1)
             act = fused_silu_mul_bf16(gate, up)
             down = w4a16_decode_gemm(act, lw.down_w4, lw.down_sg)
         else:
-            gate, up = w4a8_qqq_gemm(h2, lw.gateup_w4, lw.gateup_sg).chunk(2, dim=-1)
-            act = fused_silu_mul_bf16(gate, up)
-            down = w4a8_qqq_gemm(act, lw.down_w4, lw.down_sg)
+            x_i8, sa_i8 = fused_add_gemma_rms_norm_int8(x, h_res, lw.norm2)
+            gate, up = w4a8_qqq_gemm_prequant(
+                x_i8, sa_i8, lw.gateup_w4, lw.gateup_sg, orig_prefix_shape=(B, T)
+            ).chunk(2, dim=-1)
+            act_i8, sa2_i8 = fused_silu_mul_int8(gate, up)
+            down = w4a8_qqq_gemm_prequant(
+                act_i8, sa2_i8, lw.down_w4, lw.down_sg, orig_prefix_shape=(B, T)
+            )
         if tp_ctx is not None:
             tp_ctx.allreduce_bf16_(down)
         return (down, None, None) if defer_down else (x + down)
