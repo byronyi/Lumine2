@@ -56,6 +56,19 @@
 | **Remote 1× H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | Game on PC, model deployed remotely: **77–100 ms** per step (+~7 ms network), smooth real-time play |
 | **Remote 2× H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / GPU | Game on PC, model across 2 remote GPUs: **69–73 ms** per step, **100%** of actions respond within 200 ms |
 
+<a id="hardware-matrix"></a>
+
+### Hardware Support Matrix
+
+| GPU / Platform | Status | Backend & Recommended Setup | Notes |
+|---|---|---|---|
+| **NVIDIA Hopper (H100 / H200, SM90, 80 GB)** | ✅ Supported | FA3 + contiguous FP8 KV (`TP=1` or NVLink `TP=2`) | Lowest latency (**69–100 ms**); supports `KV_CACHE_DTYPE=bf16` |
+| **NVIDIA Blackwell (RTX 5090 / 5080 / 5070 Ti, SM120, 16–32 GB)** | ✅ Supported | SM120 FMHA + paged FP8 KV; WSL2/Linux or native Windows | **1× RTX 5090 D v2 (24 GB)** tested same-PC with game (**136 ms** avg, 14.1 GB VRAM); 16 GB cards should use a remote game PC or shorter `MAX_LEN` |
+| **Dual 16 GB Consumer GPUs (non-P2P, e.g. 2× RTX 5060 Ti 16 GB)** | ✅ Supported | `TP_SIZE=2 TP2_TRANSPORT=shm` (zero-copy mapped host SHM) | Verified at full 128K context without NVLink or PCIe P2P (`ulimit -l` / `RLIMIT_MEMLOCK` applies) |
+| **NVIDIA Ada (RTX 4090 / 4080 / 4070 / L4, SM89, 16–24 GB)** | ✅ Supported | Portable Triton/SDPA + paged FP8 KV (Linux/WSL2 & native Windows) | 16 GB cards need reduced `MAX_LEN` (e.g. `32768`) or remote split; opt-in FP16-accum prefill speedup (`SM89_FP16_ACCUM=1`) in PR #19 |
+| **NVIDIA Ampere (RTX 3090 / 3080 Ti / A100, SM80–SM86)** | 🚧 In Progress | Tracked in [Issue #18](https://github.com/LumineResearch/Lumine2/issues/18) | Hardware lacks native FP8 Tensor Cores; online INT8/W8A16 & 12 GB community efforts are tracked in #18 |
+| **AMD ROCm (RDNA 3, e.g. RX 7900 XTX 24 GB)** | 🧪 In Review | Experimental portable Triton + BF16-dot paged-FP8 prefill ([PR #10](https://github.com/LumineResearch/Lumine2/pull/10)) | Under final review; uses ROCm Linux/WSL2 |
+
 <a id="quick-start"></a>
 
 ## Quick Start
@@ -282,6 +295,7 @@ The vocabulary has 85 keys:
 | [04 · Client configuration](client/docs/CONFIGURATION.md) | Tasks, keys, modes and adding new game prompts |
 | [05 · Architecture & implementation](server/docs/ARCHITECTURE.md) | SASH diagrams, cache reuse and the inference engine |
 | [06 · API reference](server/docs/API.md) | Request formats, response examples and custom client integration |
+| [07 · Adding a custom game](docs/CUSTOM_GAME_GUIDE.md) | Prompt templates, key names, Windows input setup and debugging |
 
 <details>
 <summary>Directory structure</summary>
@@ -316,6 +330,7 @@ Lumine2/
 > **Host Machine Safety:** Because Lumine 2 controls games through **OS-level keyboard and mouse events** rather than a game-specific API, its actions are not strictly confined to the game window. Unexpected clicks, key combinations, or interactions with system dialogs could affect other applications or OS files. We recommend running Client only in an **isolated or dedicated environment** (such as a VM or dedicated test machine with no personal or sensitive data), under a **restricted user account**, and under **continuous human supervision** ready to interrupt execution via **Ctrl+F12** or **Ctrl+C**.
 
 - **Fair Play & Responsible Use:** Lumine 2 is intended for research, single-player experimentation, automated game testing, and interactive assistance. Do not use it for cheating, gaining unfair competitive advantage in online multiplayer games, or deploying automation that violates a game’s terms of service.
+- **Input Mechanism & Anti-Cheat Scope:** Client uses standard Windows software-level OS input APIs (`SendInput`). We do **not** implement, support, or encourage kernel-level input drivers, hardware spoofing, or any anti-cheat bypasses. Online multiplayer games or titles with anti-cheat systems that block synthetic OS input are explicitly out of scope.
 - **Network Exposure:** Server has no authentication, and `start.sh` listens on `0.0.0.0` by default, so anyone who can reach its port can send requests. Run it only on a trusted network. For a remote Linux server, prefer `SERVER_HOST=127.0.0.1 bash start.sh ...` plus an SSH tunnel (`ssh -L 8000:127.0.0.1:8000 <user>@<server>`), keeping the client's `MODEL_API_URL` at `http://127.0.0.1:8000/v1/chat/completions`; otherwise restrict the port with a firewall.
 
 ## License
@@ -341,3 +356,17 @@ First, make sure your runtime settings are correct:
 
 > [!IMPORTANT]
 > **The last step is especially easy to overlook—make sure this setting is Off!** Restoring the default mouse sensitivity in Windows and the game does not replace disabling this option separately. It adjusts pointer displacement based on mouse movement speed, which can cause the model to overshoot GUI targets and struggle to click buttons accurately.
+
+### Which types of games work best, and what are the current capability boundaries?
+
+Lumine 2 was primarily trained and evaluated on **3D first- and third-person action, open-world, and RPG PC games** controlled with WASD movement and relative mouse camera turns (such as *Cyberpunk 2077*, *Marvel’s Spider-Man 2*, *Genshin Impact*, *Black Myth: Wukong*, and *World of Warcraft*). Known limitations include:
+
+- **2D or dense point-and-click UI games** (for example, classic point-and-click MMOs, grid-based strategy menus, or fine pixel-accurate inventory management): precision cursor clicking is much harder than 3D camera navigation and may fail even with custom prompts.
+- **Multi-hour branching puzzles or unguided hidden mechanics**: SASH retains 24 s of recent frames plus up to 15 episodic thoughts, which is strong for linear/marked objectives but can still lose track on obscure multi-stage puzzles without HUD markers.
+- **Titles that block synthetic OS input**: games protected by kernel anti-cheat are not supported.
+
+### How do I select a specific GPU on a multi-GPU machine or reduce VRAM on a 16 GB card?
+
+- **Select a specific GPU:** prefix Server startup with `CUDA_VISIBLE_DEVICES=<index>` (for example, `CUDA_VISIBLE_DEVICES=0 bash start.sh ...` on Linux/WSL2, or `$env:CUDA_VISIBLE_DEVICES="0"` on Windows PowerShell) so Server binds to the intended card.
+- **Run across two 16 GB GPUs:** use `TP_SIZE=2 TP2_TRANSPORT=shm bash start.sh ...` (works even without NVLink or PCIe P2P).
+- **Tighten VRAM on a single 16 GB GPU:** lower `MAX_LEN` (e.g., `MAX_LEN=32768`), keep `KV_CACHE_DTYPE=fp8`, and run the game on a separate PC if needed. See the [Server configuration reference](server/docs/CONFIGURATION.md).

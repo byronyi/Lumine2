@@ -56,6 +56,19 @@
 | **远端单卡 H100 (TP=1)** | 100 ms | 5.55× | 14.2 GB | 本地玩游戏、远端部署模型推理：单步 **77–100 ms**（另加约 7 ms 网络延迟），全程流畅实时 |
 | **远端双卡 H100 (TP=2)** | 73 ms | 7.59× | 9.0 GB / 卡 | 本地玩游戏、远端双卡并行推理：单步 **69–73 ms**，**100%** 的操作在 200 ms 内响应 |
 
+<a id="hardware-matrix"></a>
+
+### 硬件支持矩阵
+
+| GPU / 平台 | 状态 | 后端与推荐配置 | 说明 |
+|---|---|---|---|
+| **NVIDIA Hopper（H100 / H200，SM90，80 GB）** | ✅ 已支持 | FA3 + 连续 FP8 KV（`TP=1` 或 NVLink `TP=2`） | 延迟最低（**69–100 ms**）；支持 `KV_CACHE_DTYPE=bf16` |
+| **NVIDIA Blackwell（RTX 5090 / 5080 / 5070 Ti，SM120，16–32 GB）** | ✅ 已支持 | SM120 FMHA + 分页 FP8 KV；WSL2/Linux 或原生 Windows | **单卡 RTX 5090 D v2（24 GB）**已验证同机共跑游戏（均值 **136 ms**，峰值显存 14.1 GB）；16 GB 卡建议分机跑游戏或调小 `MAX_LEN` |
+| **双 16 GB 消费级显卡（无 P2P，如 2× RTX 5060 Ti 16 GB）** | ✅ 已支持 | `TP_SIZE=2 TP2_TRANSPORT=shm`（零拷贝映射主机共享内存） | 无需 NVLink 或 PCIe P2P，已实测跑通满 128K 上下文（注意 `ulimit -l` / `RLIMIT_MEMLOCK` 限制） |
+| **NVIDIA Ada（RTX 4090 / 4080 / 4070 / L4，SM89，16–24 GB）** | ✅ 已支持 | Portable Triton/SDPA + 分页 FP8 KV（Linux/WSL2 与原生 Windows） | 16 GB 卡建议降低 `MAX_LEN`（如 `32768`）或分机部署；消费级 40 系可选预填充加速（`SM89_FP16_ACCUM=1`）见 PR #19 |
+| **NVIDIA Ampere（RTX 3090 / 3080 Ti / A100，SM80–SM86）** | 🚧 规划/推进中 | 跟踪于 [Issue #18](https://github.com/LumineResearch/Lumine2/issues/18) | 硬件无原生 FP8 Tensor Core；在线 INT8/W8A16 与 12 GB 社区适配进展跟踪见 #18 |
+| **AMD ROCm（RDNA 3，如 RX 7900 XTX 24 GB）** | 🧪 审阅中 | 实验性 Portable Triton + BF16-dot 分页 FP8 预填充（[PR #10](https://github.com/LumineResearch/Lumine2/pull/10)） | 审阅收尾中，基于 ROCm Linux/WSL2 |
+
 <a id="quick-start"></a>
 
 ## 快速开始
@@ -282,6 +295,7 @@ Lumine 2 在 Qwen3.5 词表上新增了 5 个特殊 token。图像和对话轮�
 | [04 · 客户端配置](client/docs/CONFIGURATION.zh-CN.md) | 任务指令、按键、模式与新增游戏提示词 |
 | [05 · 架构与实现](server/docs/ARCHITECTURE.zh-CN.md) | SASH 结构图、缓存复用与推理引擎细节 |
 | [06 · API 接口](server/docs/API.zh-CN.md) | 请求格式、响应示例与自定义客户端接入 |
+| [07 · 新增自定义游戏](docs/CUSTOM_GAME_GUIDE.zh-CN.md) | 提示词模板、按键命名、Windows 输入设置与排障 |
 
 <details>
 <summary>目录结构</summary>
@@ -316,6 +330,7 @@ Lumine2/
 > **宿主机安全提示：** Lumine 2 通过**操作系统级键鼠事件**（而非游戏专用 API）进行操控，动作并非严格限定在游戏窗口内。异常输出、误点击或意外组合键可能触及桌面其他应用或系统弹窗，极端情况下存在修改/删除文件或改动系统设置的风险。我们建议仅在**隔离或专用测试环境**（如无个人敏感数据的虚拟机或专用测试机）、**受限用户账户**以及**持续人工值守**条件下运行，并随时准备按 **Ctrl+F12** 或 **Ctrl+C** 中断控制。
 
 - **合规使用与公平竞技：** Lumine 2 面向研究、个人单机体验、游戏测试与交互辅助等合规场景。请勿用于作弊外挂、在多人在线游戏中获取不公平优势或部署违反游戏服务条款的自动化脚本。
+- **输入方式与反作弊边界：** Client 仅使用 Windows 标准软件层系统输入接口（`SendInput`）。本项目**不实现、不支持也不鼓励**内核级输入驱动、硬件外设欺骗或任何反作弊绕过手段；屏蔽合成输入的强反作弊多人网游明确不在支持范围内。
 - **网络暴露：** Server 不带鉴权，`start.sh` 默认监听 `0.0.0.0`，任何能访问该端口的人都可以向它发送请求，请仅在可信网络中使用。使用远端 Linux 服务器时，建议以 `SERVER_HOST=127.0.0.1 bash start.sh ...` 启动并通过 SSH 隧道连接（`ssh -L 8000:127.0.0.1:8000 <user>@<server>`），客户端 `MODEL_API_URL` 保持为 `http://127.0.0.1:8000/v1/chat/completions`；否则请用防火墙限制该端口的访问来源。
 
 ## 许可证
@@ -341,3 +356,17 @@ Lumine2/
 
 > [!IMPORTANT]
 > **最后一步非常容易被忽视，请务必确认已关闭！** 即使 Windows 和游戏内的鼠标灵敏度都已恢复默认，也需要单独关闭此选项。它会根据鼠标移动速度调整指针位移，可能导致模型在 GUI 中移动过头、难以准确点击按钮。
+
+### 模型最擅长哪类游戏？目前有哪些能力边界？
+
+Lumine 2 主要在**采用 WASD 移动 + 相对鼠标镜头控制的 3D 第一/第三人称动作、开放世界与 RPG PC 游戏**（如《赛博朋克 2077》《漫威蜘蛛侠 2》《原神》《黑神话：悟空》《魔兽世界》）上训练和评测。当前已知的能力边界包括：
+
+- **2D 或高密度纯鼠标点选（Point-and-Click）界面游戏**（例如传统点选式 MMO、格子策略菜单、极精细像素级背包操作）：相比 3D 视角导航，精准光标点击难度更高，即便自定义提示词也可能失效。
+- **无明显界面指引的多小时复杂解谜或隐藏机制**：SASH 保留最近 24 秒画面与最多 15 轮情节思考，擅长有任务标记的主线推进，但面对缺少 HUD 指引的隐晦多阶段谜题仍可能迷失。
+- **屏蔽软件合成输入的反作弊游戏**：受内核级反作弊保护的网游不在支持范围内。
+
+### 多卡机器如何指定 GPU，或 16 GB 显卡如何压缩显存？
+
+- **指定运行显卡：** 启动 Server 前设置 `CUDA_VISIBLE_DEVICES=<编号>`（例如 Linux/WSL2 下 `CUDA_VISIBLE_DEVICES=0 bash start.sh ...`，Windows PowerShell 下 `$env:CUDA_VISIBLE_DEVICES="0"`），避免多卡机器选错显卡。
+- **双 16 GB 显卡并行：** 使用 `TP_SIZE=2 TP2_TRANSPORT=shm bash start.sh ...`（无需 NVLink 或 PCIe P2P）。
+- **单张 16 GB 显卡压低显存：** 适当调低 `MAX_LEN`（如 `MAX_LEN=32768`）、保持 `KV_CACHE_DTYPE=fp8`，必要时把游戏与 Server 分机部署。详见[服务端配置附录](server/docs/CONFIGURATION.zh-CN.md)。
