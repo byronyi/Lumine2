@@ -581,13 +581,7 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w4_mlp_mode = (config.get_str("W4_MLP") or "off").strip().lower()
     w4_lm_head = config.get_bool("W4_LM_HEAD")
     w4_calib_path = config.get_str("W4_CALIB_PATH") or ""
-    w4_skip_raw = (config.get_str("W4_MLP_SKIP_LAYERS") or "").strip()
-    w4_skip_layers: set[int] = set()
-    if w4_skip_raw:
-        for tok in w4_skip_raw.split(","):
-            tok = tok.strip()
-            if tok:
-                w4_skip_layers.add(int(tok))
+    w4_skip_layers = config.parse_w4_skip_layers()
     w4_calib = None
     w4_prepacked_layers = None
     if w4_mlp_mode != "off" and w4_calib_path and Path(w4_calib_path).exists():

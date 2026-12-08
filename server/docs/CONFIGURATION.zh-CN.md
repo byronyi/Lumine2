@@ -592,8 +592,8 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP_<wbr>SKIP_<wbr>LAYERS</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">启用 W4_<wbr>MLP 时保留为 FP8 的 Transformer 层索引（逗号分隔，Lumine2 推荐 &#x27;1,7,9,11&#x27;）；留空表示全部 32 层均使用 W4。 <em>（高级）</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">1,7,9,11</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">启用 W4_<wbr>MLP 时保留为 FP8 的 Transformer 层索引（逗号分隔，默认 &#x27;1,7,9,11&#x27;）；设为 &#x27;&#x27; 或 &#x27;none&#x27; 表示全部 32 层均使用 W4（0-skip）。 <em>（高级）</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>

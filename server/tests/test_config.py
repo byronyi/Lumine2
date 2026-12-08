@@ -127,6 +127,19 @@ class IsDisabledTests(unittest.TestCase):
         for v in ("1", "true", "draft_vocab.json", None):
             self.assertFalse(config.is_disabled(v), f"Expected enabled/unset for {v!r}")
 
+    def test_w4_skip_layers_default_and_overrides(self):
+        env = {"W4_MLP": "qqq"}
+        config.apply_defaults(env)
+        self.assertEqual(env["W4_MLP_SKIP_LAYERS"], "1,7,9,11")
+        self.assertEqual(config.parse_w4_skip_layers(environ=env), {1, 7, 9, 11})
+        for disabled in ("", "none", "NONE", "off"):
+            env_off = {"W4_MLP": "qqq", "W4_MLP_SKIP_LAYERS": disabled}
+            config.apply_defaults(env_off)
+            self.assertEqual(config.parse_w4_skip_layers(environ=env_off), set())
+        env_custom = {"W4_MLP": "qqq", "W4_MLP_SKIP_LAYERS": "0, 2, 15"}
+        config.apply_defaults(env_custom)
+        self.assertEqual(config.parse_w4_skip_layers(environ=env_custom), {0, 2, 15})
+
 
 if __name__ == "__main__":
     unittest.main()

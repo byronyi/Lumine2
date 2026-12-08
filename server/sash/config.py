@@ -205,9 +205,9 @@ SETTINGS: tuple[Setting, ...] = (
        "Optional calibration or pre-packed GPTQ file (.pt) for W4_MLP; scales are absorbed into norm2 and up_proj with zero runtime overhead.",
        "可选的 W4_MLP 校准或预打包 GPTQ 文件（.pt），缩放因子直接吸收进 norm2 与 up_proj，零运行时开销。",
        advanced=True),
-    _s("W4_MLP_SKIP_LAYERS", "str", "", HARDWARE,
-       "Comma-separated transformer layer indices to keep in FP8 when W4_MLP is enabled (recommended for Lumine2: '1,7,9,11'). Empty keeps all 32 layers in W4.",
-       "启用 W4_MLP 时保留为 FP8 的 Transformer 层索引（逗号分隔，Lumine2 推荐 '1,7,9,11'）；留空表示全部 32 层均使用 W4。",
+    _s("W4_MLP_SKIP_LAYERS", "str", "1,7,9,11", HARDWARE,
+       "Comma-separated transformer layer indices to keep in FP8 when W4_MLP is enabled (default: '1,7,9,11'). Set to '' or 'none' for 0-skip (all 32 layers in W4).",
+       "启用 W4_MLP 时保留为 FP8 的 Transformer 层索引（逗号分隔，默认 '1,7,9,11'）；设为 '' 或 'none' 表示全部 32 层均使用 W4（0-skip）。",
        advanced=True),
     _s("W4_LM_HEAD", "bool", "0", HARDWARE,
        "Quantize lm_head to 4-bit group-128 (saves ~500 MB VRAM on 8 GB GPUs; requires PHASE_ADAPTIVE_DRAFT=0, MTP_ACTION_GRAMMAR=0, GRAMMAR_SPARSE_HEAD=0).",
@@ -266,6 +266,19 @@ def _raw(name: str, environ) -> str | None:
 def is_disabled(value: str | None) -> bool:
     """True for a path-like setting explicitly switched off (0, none, off, false or empty)."""
     return value is not None and str(value).strip().lower() in _DISABLED
+
+
+def parse_w4_skip_layers(raw: str | None = None, environ=None) -> set[int]:
+    """Parse W4_MLP_SKIP_LAYERS into a set of integer layer indices.
+
+    Unset defaults to ``{1, 7, 9, 11}`` via the config registry; explicit empty
+    string, ``'none'``, ``'off'``, or ``'false'`` returns an empty set (0-skip).
+    """
+    val = get_str("W4_MLP_SKIP_LAYERS", environ=environ) if raw is None else raw
+    text = (val or "").strip()
+    if not text or text.lower() in ("none", "off", "false"):
+        return set()
+    return {int(tok.strip()) for tok in text.split(",") if tok.strip()}
 
 
 def get_str(name: str, environ=None) -> str | None:
