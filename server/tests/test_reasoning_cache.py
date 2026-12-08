@@ -770,6 +770,33 @@ class ReasoningSessionResetTests(_WorkflowHarness, unittest.TestCase):
             self.ns["_check_capacity"](8, auto_evict=False)
         self.assertEqual(caught.exception.status_code, 507)
 
+    def test_slide_reasoning_turns_recovers_when_mtp_cache_saturates(self):
+        self._seed_session()
+        self._run_sim_turn({"role": "user", "content": "a1"}, self.ACTION)
+        self.assertEqual(len(self.state.turn_kv_counts), 3)
+        # Simulate MTP_KV_LEN saturation where mtp_seq clamped below booked turn_mtp_counts.
+        self.state.turn_mtp_counts = [120, 40, 40]
+        self.ex.mtp_seq.fill_(100)
+        self.ex._mtp_seq_cpu = 100
+        self.ex._reasoning_checkpoint["mtp_seq"] = 120
+        self.ex._reasoning_checkpoint["mtp_seq_cpu"] = 120
+        pos_before = self.state.req.pos
+        evicted_kv = self.state.turn_kv_counts[1]
+
+        # Must compact main KV cleanly by resetting MTP cache rather than raising.
+        self.ns["_slide_reasoning_turns"](1, 1)
+        self.assertEqual(self.state.req.pos, pos_before - evicted_kv)
+        self.assertEqual(int(self.ex.mtp_seq.item()), 0)
+        self.assertEqual(self.ex._mtp_seq_cpu, 0)
+        self.assertEqual(self.state.turn_mtp_counts, [0, 0])
+        self.assertEqual(self.ex._reasoning_checkpoint["mtp_seq"], 0)
+        self.assertEqual(self.ex._reasoning_checkpoint["mtp_seq_cpu"], 0)
+
+        # Restoring the reasoning boundary afterwards must keep MTP cursor consistent.
+        self.ns["_clear_action_frames"](source="test")
+        self.assertEqual(int(self.ex.mtp_seq.item()), 0)
+        self.assertEqual(self.state.turn_mtp_counts, [0])
+
 
 if __name__ == "__main__":
     unittest.main()

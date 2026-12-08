@@ -945,8 +945,11 @@ def _evict_one(n_cached: int) -> int:
     ev_rope     = _state.turn_rope_counts[0]
     ev_mtp      = _state.turn_mtp_counts[0]
     kv_before_e = _state.req.pos
-    _executor.evict_oldest_turn(_state.req, ev_count, _state.system_prefix,
-                                rope_count=ev_rope, mtp_count=ev_mtp)
+    if not _executor.evict_oldest_turn(_state.req, ev_count, _state.system_prefix,
+                                       rope_count=ev_rope, mtp_count=ev_mtp):
+        if _executor.evict_oldest_turn(_state.req, ev_count, _state.system_prefix,
+                                       rope_count=ev_rope, mtp_count=None):
+            _state.turn_mtp_counts = [0] * len(_state.turn_mtp_counts)
     _state.turn_kv_counts.pop(0)
     _state.turn_rope_counts.pop(0)
     _state.turn_mtp_counts.pop(0)
@@ -968,6 +971,11 @@ def _evict_one(n_cached: int) -> int:
     return n_cached - 1
 
 
+def _mtp_trim_budget() -> int:
+    mtp_max = int(getattr(_executor, "mtp_max_len", 16384))
+    return min(3072, max(256, mtp_max // 2))
+
+
 def _needs_mtp_trim() -> bool:
     """Return True if MTP draft cache spans can be trimmed now without affecting active turns."""
     if _reasoning:
@@ -975,7 +983,7 @@ def _needs_mtp_trim() -> bool:
             _state.turn_mtp_counts[j] > 0
             for j in range(_state.reasoning_prefix_turns, max(0, len(_state.turn_mtp_counts) - 1))
         )
-    return sum(_state.turn_mtp_counts) > 3072 and len(_state.turn_mtp_counts) > 2
+    return sum(_state.turn_mtp_counts) > _mtp_trim_budget() and len(_state.turn_mtp_counts) > 2
 
 
 def _trim_mtp_cache() -> bool:
@@ -987,14 +995,16 @@ def _trim_mtp_cache() -> bool:
             if _mc > 0 and _executor.evict_mtp_span(sum(_state.turn_mtp_counts[:_j]), _mc, rope_count=0):
                 _state.turn_mtp_counts[_j] = 0
                 trimmed = True
-    elif sum(_state.turn_mtp_counts) > 3072 and len(_state.turn_mtp_counts) > 2:
-        for _j in range(len(_state.turn_mtp_counts) - 2):
-            if sum(_state.turn_mtp_counts) <= 3072:
-                break
-            _mc = _state.turn_mtp_counts[_j]
-            if _mc > 0 and _executor.evict_mtp_span(sum(_state.turn_mtp_counts[:_j]), _mc, rope_count=0):
-                _state.turn_mtp_counts[_j] = 0
-                trimmed = True
+    else:
+        budget = _mtp_trim_budget()
+        if sum(_state.turn_mtp_counts) > budget and len(_state.turn_mtp_counts) > 2:
+            for _j in range(len(_state.turn_mtp_counts) - 2):
+                if sum(_state.turn_mtp_counts) <= budget:
+                    break
+                _mc = _state.turn_mtp_counts[_j]
+                if _mc > 0 and _executor.evict_mtp_span(sum(_state.turn_mtp_counts[:_j]), _mc, rope_count=0):
+                    _state.turn_mtp_counts[_j] = 0
+                    trimmed = True
     return trimmed
 
 
@@ -1536,13 +1546,27 @@ def _slide_reasoning_turns(start: int, count: int) -> None:
     ev_rope = sum(_state.turn_rope_counts[start:end])
     mtp_offset = sum(_state.turn_mtp_counts[:start])
     ev_mtp = sum(_state.turn_mtp_counts[start:end])
+    mtp_reset = False
     if not _executor.evict_turn_span(
             _state.req, ev_count, offset, rope_count=ev_rope,
             mtp_count=ev_mtp, mtp_offset=mtp_offset):
-        raise RuntimeError("Reasoning cache span could not be compacted")
+        # When MTP_KV_LEN saturates, mtp_seq clamps below sum(turn_mtp_counts).
+        # Fall back to clearing the draft cache so main KV sliding still succeeds.
+        if not _executor.evict_turn_span(
+                _state.req, ev_count, offset, rope_count=ev_rope,
+                mtp_count=None):
+            raise RuntimeError("Reasoning cache span could not be compacted")
+        mtp_reset = True
     del _state.turn_kv_counts[start:end]
     del _state.turn_rope_counts[start:end]
     del _state.turn_mtp_counts[start:end]
+    if mtp_reset:
+        _state.turn_mtp_counts = [0] * len(_state.turn_mtp_counts)
+        ckpt = getattr(_executor, "_reasoning_checkpoint", None)
+        if isinstance(ckpt, dict):
+            ckpt["mtp_seq"] = 0
+            ckpt["mtp_seq_cpu"] = 0
+        ev_mtp = 0
     if end == n_turns:
         # The last reply was discarded, including its not-yet-prefilled tail.
         _state.pending_close = False
