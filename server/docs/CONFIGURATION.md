@@ -593,7 +593,7 @@ KV cache precision, attention backends and architecture-specific kernel switches
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>MLP_<wbr>SKIP_<wbr>LAYERS</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">str</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;"></code></td>
-      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Comma-separated transformer layer indices to keep in FP8 when W4_<wbr>MLP is enabled (e.g. &#x27;4,5,6,7&#x27; or &#x27;12,13,14,15&#x27;). Empty keeps all 32 layers in W4. <em>(advanced)</em></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">Comma-separated transformer layer indices to keep in FP8 when W4_<wbr>MLP is enabled (recommended for Lumine2: &#x27;1,7,9,11&#x27;). Empty keeps all 32 layers in W4. <em>(advanced)</em></td>
     </tr>
     <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">W4_<wbr>LM_<wbr>HEAD</code></td>

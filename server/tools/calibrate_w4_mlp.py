@@ -148,6 +148,8 @@ def _extract_system_prompt(rec: dict, default_prompt: str) -> str:
         return sm
     instr = rec.get("instruction")
     if isinstance(instr, str) and instr.strip():
+        if "<instruction>" in default_prompt:
+            return default_prompt.replace("<instruction>", instr.strip())
         return f"{default_prompt}\n当前任务：{instr.strip()}"
     return default_prompt
 
