@@ -235,6 +235,18 @@ def test_gptq_quant_w4_g128_beats_rtn_on_correlated_activations():
     mse_gptq = (Y - X @ wq_gptq.T).pow(2).mean().item()
     assert mse_gptq < mse_rtn * 0.70, f"Expected GPTQ MSE ({mse_gptq:.6f}) << RTN ({mse_rtn:.6f})"
 
+    # Verify block-preserving actorder improves correlated outlier-channel quantization with same contiguous layout
+    scales = torch.logspace(-1, 1.5, K, device=dev)
+    X_out = torch.randn(1024, K, device=dev) * scales[None, :]
+    H_out = (X_out.T @ X_out) / X_out.shape[0]
+    Y_out = X_out @ W.T
+    wp_seq, sg_seq = gptq_quant_w4_g128(W, H_out, damp_perc=0.05, block_actorder=False)
+    wp_ba, sg_ba = gptq_quant_w4_g128(W, H_out, damp_perc=0.05, block_actorder=True)
+    assert wp_ba.shape == wp_seq.shape and sg_ba.shape == sg_seq.shape
+    mse_seq = (Y_out - X_out @ unpack_w4_g128(wp_seq, sg_seq, dtype=torch.float32).T).pow(2).mean().item()
+    mse_ba = (Y_out - X_out @ unpack_w4_g128(wp_ba, sg_ba, dtype=torch.float32).T).pow(2).mean().item()
+    assert mse_ba < mse_seq, f"Expected block_actorder MSE ({mse_ba:.6f}) < sequential ({mse_seq:.6f})"
+
     # Verify AWQ scale is monotonic and bounded
     rms = torch.tensor([0.01, 0.1, 1.0, 10.0, 100.0], device=dev)
     s = compute_awq_scale(rms, alpha=0.25)

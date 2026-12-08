@@ -156,7 +156,8 @@ def _load_jsonl_windows(
     jsonl_paths: list[str],
     max_turns: int = 24,
     window_turns: int = 4,
-    max_scan_per_file: int = 1000,
+    max_scan_per_file: int = 10000,
+    thought_ratio: float = 0.75,
 ) -> list[list[dict]]:
     """Select balanced multi-turn windows covering both reasoning and action turns."""
     per_file_records: list[list[dict]] = []
@@ -198,7 +199,8 @@ def _load_jsonl_windows(
 
         # Prioritize windows anchored around reasoning turns so calibration sees
         # multi-turn gameplay context -> spontaneous <|thought_start|> -> Chinese prose -> action.
-        max_thought_windows = max(1, (budget // w + 1) // 2 + 1)
+        n_win_budget = max(1, budget // w)
+        max_thought_windows = max(1, int(round(n_win_budget * max(0.0, min(1.0, thought_ratio)))))
         if thought_idxs:
             if len(thought_idxs) > max_thought_windows:
                 pick = np.linspace(0, len(thought_idxs) - 1, max_thought_windows, dtype=int).tolist()
@@ -250,33 +252,58 @@ def _build_token_weights(
     text_weight: float,
     thought_weight: float,
     device: str,
-) -> torch.Tensor:
-    """Balance Hessian token weights so vision patches don't drown out reasoning/action tokens."""
+    im_end_id: int | None = None,
+    sys_weight: float = 1.0,
+) -> tuple[torch.Tensor, dict[str, float]]:
+    """Balance Hessian token weights across vision, static system prompt, action, and reasoning tokens."""
     n = len(token_ids)
     w = [1.0] * n
+    # Identify the initial system prompt span (up to the first <|im_end|>) so repeated
+    # copies of the static ~1.4K-token system prompt don't dominate 65%+ of the Hessian.
+    sys_end = -1
+    if im_end_id is not None:
+        for j, tid in enumerate(token_ids):
+            if tid == im_end_id:
+                sys_end = j
+                break
     in_thought = False
+    mass = {"sys": 0.0, "vis": 0.0, "thought": 0.0, "action": 0.0}
     for j, tid in enumerate(token_ids):
+        if j <= sys_end:
+            w[j] = sys_weight
+            mass["sys"] += sys_weight
+            continue
         if tid == image_pad_id:
             w[j] = 1.0
+            mass["vis"] += 1.0
             continue
         if thought_start_id is not None and tid == thought_start_id:
             in_thought = True
             w[j] = thought_weight
-            if j > 0 and token_ids[j - 1] != image_pad_id:
+            mass["thought"] += thought_weight
+            if j > sys_end + 1 and token_ids[j - 1] != image_pad_id:
+                old = w[j - 1]
                 w[j - 1] = thought_weight
+                mass["action"] -= old
+                mass["thought"] += thought_weight
             continue
         if in_thought:
             w[j] = thought_weight
+            mass["thought"] += thought_weight
             if thought_end_id is not None and tid == thought_end_id:
                 in_thought = False
             continue
         if action_start_id is not None and tid == action_start_id:
             w[j] = thought_weight
-            if j > 0 and token_ids[j - 1] != image_pad_id:
+            mass["action"] += thought_weight
+            if j > sys_end + 1 and token_ids[j - 1] != image_pad_id:
+                old = w[j - 1]
                 w[j - 1] = thought_weight
+                mass["action"] += thought_weight - old
             continue
         w[j] = text_weight
-    return torch.tensor(w, dtype=torch.float32, device=device)
+        mass["action"] += text_weight
+    return torch.tensor(w, dtype=torch.float32, device=device), mass
 
 
 @torch.inference_mode()
@@ -309,12 +336,30 @@ def main() -> int:
     )
     parser.add_argument("--damp", type=float, default=0.05, help="Relative Hessian diagonal damping for gate/up GPTQ (default: 0.05).")
     parser.add_argument("--damp-down", type=float, default=None, help="Relative Hessian diagonal damping for down_proj GPTQ (defaults to --damp).")
-    parser.add_argument("--text-weight", type=float, default=12.0, help="Hessian weight multiplier for non-image text/action tokens (default: 12.0).")
+    parser.add_argument("--text-weight", type=float, default=12.0, help="Hessian weight multiplier for non-image action/chat tokens (default: 12.0).")
     parser.add_argument("--thought-weight", type=float, default=32.0, help="Hessian weight multiplier for reasoning & trigger tokens (default: 32.0).")
+    parser.add_argument("--sys-weight", type=float, default=1.0, help="Hessian weight multiplier for initial static system prompt tokens (default: 1.0).")
     parser.add_argument(
         "--no-prop",
         action="store_true",
         help="Propagate exact BF16 MLP outputs between layers during --gptq instead of quantized outputs.",
+    )
+    parser.add_argument(
+        "--no-block-actorder",
+        action="store_true",
+        help="Disable zero-overhead block-preserving actorder in gptq_quant_w4_g128.",
+    )
+    parser.add_argument(
+        "--thought-ratio",
+        type=float,
+        default=0.85,
+        help="Fraction of multi-turn calibration windows anchored on reasoning turns (default: 0.85).",
+    )
+    parser.add_argument(
+        "--default-system-prompt",
+        type=str,
+        default="",
+        help="Optional fallback system prompt text file for JSONLs lacking system_message.",
     )
     args = parser.parse_args()
 
@@ -333,14 +378,19 @@ def main() -> int:
     from transformers import AutoProcessor
     import sash.engine as eng
     from sash.kernels.kernels import fused_qk_norm_rope_prefill, gdn_prefill_preprocess
-    from sash.kernels.w4_mlp import compute_awq_scale, compute_smooth_scale, gptq_quant_w4_g128, unpack_w4_g128
+    from sash.kernels.w4_mlp import (
+        compute_awq_scale, compute_smooth_scale, gptq_quant_w4_g128, unpack_w4_g128,
+    )
 
     t0 = time.time()
     dev = "cuda"
     if torch.cuda.is_available():
         torch.cuda.set_per_process_memory_fraction(0.90)
     processor = AutoProcessor.from_pretrained(model_path)
-    sys_prompt = "You are a real-time gameplay agent observing game frames and outputting precise keyboard/mouse actions."
+    if args.default_system_prompt and Path(args.default_system_prompt).exists():
+        sys_prompt = Path(args.default_system_prompt).read_text(encoding="utf-8").strip()
+    else:
+        sys_prompt = "You are a real-time gameplay agent observing game frames and outputting precise keyboard/mouse actions."
     sd = eng._Checkpoint(model_path)
 
     embed_cpu = sd["model.language_model.embed_tokens.weight"].to(eng.DTYPE)
@@ -353,11 +403,14 @@ def main() -> int:
     thought_start_id = processor.tokenizer.convert_tokens_to_ids("<|thought_start|>")
     thought_end_id = processor.tokenizer.convert_tokens_to_ids("<|thought_end|>")
     action_start_id = processor.tokenizer.convert_tokens_to_ids("<|action_start|>")
+    im_end_id = processor.tokenizer.convert_tokens_to_ids("<|im_end|>")
+    mass_totals = {"sys": 0.0, "vis": 0.0, "thought": 0.0, "action": 0.0}
     if args.calib_jsonl:
         windows = _load_jsonl_windows(
             args.calib_jsonl,
             max_turns=args.max_turns,
             window_turns=args.window_turns,
+            thought_ratio=args.thought_ratio,
         )
         n_turns = sum(len(w) for w in windows)
         n_thought = sum(1 for w in windows for r in w if "<|thought_start|>" in r["raw_output"])
@@ -411,10 +464,12 @@ def main() -> int:
             rc, rs = eng.build_rope_mrope(pos_ids)
             xs.append(x)
             ropes.append((rc, rs))
-            tw = _build_token_weights(
+            tw, m_w = _build_token_weights(
                 cpu_toks, eng.st.IMAGE_PAD_ID, thought_start_id, thought_end_id, action_start_id,
-                args.text_weight, args.thought_weight, dev,
+                args.text_weight, args.thought_weight, dev, im_end_id=im_end_id, sys_weight=args.sys_weight,
             )
+            for k in mass_totals:
+                mass_totals[k] += m_w[k]
             tok_weights.append(tw)
             tok_is_txt.append(torch.tensor([tid != eng.st.IMAGE_PAD_ID for tid in cpu_toks], dtype=torch.bool, device=dev))
             w_thought = sum(1 for r in win if "<|thought_start|>" in r["raw_output"])
@@ -450,19 +505,23 @@ def main() -> int:
             rc, rs = eng.build_rope_mrope(pos_ids)
             xs.append(x)
             ropes.append((rc, rs))
-            tw = _build_token_weights(
+            tw, m_w = _build_token_weights(
                 cpu_toks, eng.st.IMAGE_PAD_ID, thought_start_id, thought_end_id, action_start_id,
-                args.text_weight, args.thought_weight, dev,
+                args.text_weight, args.thought_weight, dev, im_end_id=im_end_id, sys_weight=args.sys_weight,
             )
+            for k in mass_totals:
+                mass_totals[k] += m_w[k]
             tok_weights.append(tw)
             tok_is_txt.append(torch.tensor([tid != eng.st.IMAGE_PAD_ID for tid in cpu_toks], dtype=torch.bool, device=dev))
             print(f"  frame {idx}: tokens={x.shape[1]}, vis={vis.shape[0]}", flush=True)
 
     tot_w = sum(float(tw.sum().item()) for tw in tok_weights)
-    txt_w = sum(float(tw[m].sum().item()) for tw, m in zip(tok_weights, tok_is_txt))
     print(
         f"[calib] total tokens across {len(xs)} sequence(s): {sum(x.shape[1] for x in xs)} "
-        f"(weighted mass: text={100.0 * txt_w / max(tot_w, 1e-6):.1f}%, vis={100.0 * (tot_w - txt_w) / max(tot_w, 1e-6):.1f}%)",
+        f"(weighted mass: thought={100.0 * mass_totals['thought'] / max(tot_w, 1e-6):.1f}%, "
+        f"action={100.0 * mass_totals['action'] / max(tot_w, 1e-6):.1f}%, "
+        f"sys={100.0 * mass_totals['sys'] / max(tot_w, 1e-6):.1f}%, "
+        f"vis={100.0 * mass_totals['vis'] / max(tot_w, 1e-6):.1f}%)",
         flush=True,
     )
 
@@ -631,6 +690,7 @@ def main() -> int:
                 tot_tok += h2_orig.shape[0]
 
             # 1) Channel scaling s1 -> absorb 1/s1 into norm2 -> H1 on exact post-absorption activations
+            use_block_act = not args.no_block_actorder
             if args.scale_mode == "awq":
                 x_rms = (x_sq_sum / max(tot_w, 1e-6)).sqrt()
                 s1 = compute_awq_scale(x_rms, alpha=alpha_gateup)
@@ -650,7 +710,9 @@ def main() -> int:
             H1 /= max(tot_w, 1e-6)
 
             gu_w_s = torch.cat([gate_w.float() * s1[None, :], up_w.float() * s1[None, :]], dim=0)
-            gateup_w4, gateup_sg = gptq_quant_w4_g128(gu_w_s, H1, damp_perc=args.damp)
+            gateup_w4, gateup_sg = gptq_quant_w4_g128(
+                gu_w_s, H1, damp_perc=args.damp, block_actorder=use_block_act,
+            )
             del H1, gu_w_s
 
             # 2) Compute down_proj input using ALREADY-QUANTIZED gate/up, then s2 absorption into up_sg
@@ -689,7 +751,9 @@ def main() -> int:
             H2 /= max(tot_w, 1e-6)
             torch.backends.cuda.matmul.allow_tf32 = prev_tf32
 
-            down_w4, down_sg = gptq_quant_w4_g128(down_w.float() * s2[None, :], H2, damp_perc=damp_down)
+            down_w4, down_sg = gptq_quant_w4_g128(
+                down_w.float() * s2[None, :], H2, damp_perc=damp_down, block_actorder=use_block_act,
+            )
             del H2
 
             # 3) Propagate quantized MLP output forward + measure vision & text cosine similarity

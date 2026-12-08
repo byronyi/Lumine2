@@ -1237,7 +1237,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
     row-wise FP8 quantization epilogues.
     """
     B, T, _ = x.shape
-    has_w4_mlp = bool(w.layers) and getattr(w.layers[0], "gateup_w4", None) is not None
+    has_w4_mlp = any(getattr(lw, "gateup_w4", None) is not None for lw in w.layers)
     if has_w4_mlp or not (B == 1 and T == 4 and is_fused_fp8_decode_enabled(x.device)):
         down = None
         for i, lw in enumerate(w.layers):

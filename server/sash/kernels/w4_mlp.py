@@ -149,19 +149,28 @@ def gptq_quant_w4_g128(
     hessian: torch.Tensor,
     group_size: int = 128,
     damp_perc: float = 0.01,
-    mse_ratios: tuple[float, ...] = (0.76, 0.80, 0.84, 0.88, 0.91, 0.94, 0.97, 1.00),
+    mse_ratios: tuple[float, ...] = (
+        0.64, 0.68, 0.72, 0.76, 0.80, 0.83, 0.86, 0.89, 0.91, 0.93, 0.95, 0.97, 0.985, 1.00,
+    ),
+    block_actorder: bool = True,
+    asym_range: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Block-128 GPTQ (actorder=False) packing directly to SASH's split-half W4-g128 layout.
+    """Block-128 GPTQ packing directly to SASH's split-half W4-g128 layout.
 
-    Uses exact contiguous group-128 alignment so runtime kernels incur zero permutation
-    or dequantization overhead. Scales are quantized to bfloat16 before intra-block error
-    propagation so GPTQ compensates for bf16 scale rounding as well.
+    When `block_actorder=True`, permutes whole 128-column groups by descending
+    total Hessian diagonal AND columns within each group by descending Hessian
+    diagonal before Cholesky/GPTQ, then unpermutes back to original layout.
+    Because columns never cross 128-element group boundaries, runtime kernels
+    still see exact contiguous group-128 alignment with zero g_idx overhead.
     """
     N, K = w.shape
     assert K % group_size == 0, f"K={K} must be divisible by group_size={group_size}"
     assert hessian.shape == (K, K), f"Expected Hessian ({K}, {K}), got {tuple(hessian.shape)}"
 
     dev = w.device
+    G = K // group_size
+    half_g = group_size // 2
+
     W = w.float().clone()
     H = hessian.to(device=dev).clone()
 
@@ -171,6 +180,23 @@ def gptq_quant_w4_g128(
         H[dead, dead] = 1.0
         W[:, dead] = 0.0
     h_diag_f32 = h_diag.clamp(min=0.0).float()
+
+    # Optional block-preserving actorder: permute groups + columns within each group.
+    if block_actorder:
+        h_grp = h_diag_f32.view(G, group_size)
+        grp_order = torch.argsort(h_grp.sum(dim=-1), descending=True)
+        in_grp_order = torch.argsort(h_grp, dim=-1, descending=True)  # [G, group_size]
+        base = (grp_order * group_size).unsqueeze(-1)
+        perm = (base + in_grp_order[grp_order]).reshape(K)
+        inv_perm = torch.argsort(perm)
+        W = W[:, perm].contiguous()
+        H = H[perm][:, perm].contiguous()
+        h_diag_f32 = h_diag_f32[perm]
+    else:
+        grp_order = None
+        in_grp_order = None
+        perm = None
+        inv_perm = None
 
     diag_mean = float(torch.mean(torch.diag(H)).item())
     damp = max(float(damp_perc) * diag_mean, 1e-8)
@@ -195,8 +221,6 @@ def gptq_quant_w4_g128(
         H_inv = torch.cholesky_inverse(L)
         Hinv = torch.linalg.cholesky(H_inv, upper=True).float()
 
-    G = K // group_size
-    half_g = group_size // 2
     w_pack = torch.empty((N, K // 2), dtype=torch.uint8, device=dev)
     sg = torch.empty((N, G), dtype=torch.bfloat16, device=dev)
     Q_int = torch.empty((N, group_size), dtype=torch.int16, device=dev)
@@ -212,11 +236,18 @@ def gptq_quant_w4_g128(
         if float(aw.sum().item()) <= 0.0:
             aw = torch.ones_like(aw)
 
-        amax = W_blk.abs().amax(dim=-1).clamp(min=1e-12)
+        if asym_range:
+            base_sc = torch.maximum(
+                W_blk.amax(dim=-1).clamp(min=0.0) / 7.0,
+                (-W_blk.amin(dim=-1)).clamp(min=0.0) / 8.0,
+            ).clamp(min=1e-12)
+        else:
+            base_sc = W_blk.abs().amax(dim=-1).clamp(min=1e-12) / 7.0
+
         best_err = torch.full((N,), float("inf"), dtype=torch.float32, device=dev)
-        best_sc = (amax / 7.0).to(torch.bfloat16)
+        best_sc = base_sc.to(torch.bfloat16)
         for r in mse_ratios:
-            sc_bf16 = ((amax * r) / 7.0).to(torch.bfloat16)
+            sc_bf16 = (base_sc * r).to(torch.bfloat16)
             sc_f = sc_bf16.float().clamp(min=1e-12)
             q_try = torch.clamp(torch.round(W_blk / sc_f[:, None]), -8, 7)
             diff = W_blk - q_try * sc_f[:, None]
@@ -240,10 +271,18 @@ def gptq_quant_w4_g128(
         if i2 < K:
             W[:, i2:] -= Err @ Hinv[i1:i2, i2:]
 
-        lo = (Q_int[:, :half_g] + 8).to(torch.uint8)
-        hi = (Q_int[:, half_g:] + 8).to(torch.uint8)
-        w_pack[:, g * half_g : (g + 1) * half_g] = lo | (hi << 4)
-        sg[:, g] = best_sc
+        if block_actorder:
+            orig_g = int(grp_order[g].item())
+            inv_in = torch.argsort(in_grp_order[orig_g])
+            Q_out = Q_int[:, inv_in]
+        else:
+            orig_g = g
+            Q_out = Q_int
+
+        lo = (Q_out[:, :half_g] + 8).to(torch.uint8)
+        hi = (Q_out[:, half_g:] + 8).to(torch.uint8)
+        w_pack[:, orig_g * half_g : (orig_g + 1) * half_g] = lo | (hi << 4)
+        sg[:, orig_g] = best_sc
 
     return w_pack.contiguous(), sg.contiguous()
 
