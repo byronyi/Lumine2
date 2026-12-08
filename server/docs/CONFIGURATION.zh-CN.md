@@ -572,6 +572,12 @@ MODEL_PATH=/path/to/local/model MAX_LEN=131072 bash start.sh --port 8000
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">在 GatedDeltaNet（GDN）预填充阶段启用按 value 分组的预处理。 <em>（高级）</em></td>
     </tr>
     <tr>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PREFILL_<wbr>CHUNK</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">int</td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">2048</code></td>
+      <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">单次预填充块的最大 token 数（默认 2048；8 GB 显存 GPU 可设为 1024，减少约 120–160 MiB 峰值激活显存且不影响单帧速度）。 <em>（高级）</em></td>
+    </tr>
+    <tr>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">PINNED_<wbr>EMBED_<wbr>OFFLOAD</code></td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;">bool</td>
       <td valign="top" style="vertical-align: top; overflow-wrap: anywhere;"><code style="white-space: normal; overflow-wrap: anywhere;">0</code></td>

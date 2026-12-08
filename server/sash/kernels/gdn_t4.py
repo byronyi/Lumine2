@@ -84,10 +84,14 @@ from sash.kernels.arch_profile import get_arch_profile
 
 
 def gdn_t4(A_log, a, b, dt_bias, q, k, v, h0, scale=1.0,
-           BV=None, num_warps=1, num_stages=1):
+           BV=None, num_warps=1, num_stages=1,
+           rec0=None, rec1=None, rec2=None):
     """4-token GDN recurrence.  `h0` is updated IN PLACE to the state after tok-3.
 
     Returns (o [B,4,HV,V], rec0, rec1, rec2) -- the three rollback snapshots.
+    When pre-allocated `rec0`/`rec1`/`rec2` buffers are supplied, writes into
+    them in place so multiple mutually-exclusive CUDA graphs share one set of
+    rollback buffers instead of pinning duplicate 144 MiB copies per graph.
 
     BV=8/num_warps=1 is the measured cold-L2 optimum on Hopper SM90 (132 SMs);
     BV=16/num_warps=1 is retained for SM120 via ArchProfile.gdn_bv.
@@ -99,9 +103,12 @@ def gdn_t4(A_log, a, b, dt_bias, q, k, v, h0, scale=1.0,
     HV = v.shape[2]
     BK = triton.next_power_of_2(Kd)
     o    = torch.empty(B, 4, HV, V, dtype=v.dtype, device=v.device)
-    rec0 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
-    rec1 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
-    rec2 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
+    if rec0 is None:
+        rec0 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
+    if rec1 is None:
+        rec1 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
+    if rec2 is None:
+        rec2 = torch.empty(1, HV, Kd, V, dtype=torch.float32, device=v.device)
     _gdn_t4_kernel[(triton.cdiv(V, BV), B * HV)](
         A_log, a, b, dt_bias, q, k, v, o,
         h0.view(HV, Kd, V), rec0.view(HV, Kd, V),

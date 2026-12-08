@@ -400,13 +400,36 @@ def install(ex):
     ex._record_dn_snaps = True
     with torch.cuda.stream(stream):
         for _ in range(3):
-            preamble()
+            warm_outputs = preamble()
     torch.cuda.current_stream().wait_stream(stream)
     torch.cuda.synchronize()
+    # Pre-allocate persistent outputs outside the shared CUDA graph pool so
+    # r3, r2, g1, g2, and ViT graphs can share one private pool safely.
+    ex.spec_d1 = torch.empty_like(warm_outputs[0])
+    ex.spec_d2 = torch.empty_like(warm_outputs[1])
+    ex.spec_draft_ids = torch.empty_like(warm_outputs[2])
+    ex.spec_accepts = torch.empty_like(warm_outputs[3])
+    ex.spec_sampled = torch.empty_like(warm_outputs[4])
+    if spec_diag.ENABLED and not is_rank1 and warm_outputs[5] is not None:
+        ex.spec_p = torch.empty_like(warm_outputs[5])
+        ex.spec_q = torch.empty_like(warm_outputs[6])
+    else:
+        ex.spec_p = None
+        ex.spec_q = None
+    del warm_outputs
+    graph_pool = getattr(ex, "_graph_pool", None)
     graph = torch.cuda.CUDAGraph()
     ex.capturing = True
-    with torch.cuda.graph(graph):
-        outputs = preamble()
+    with torch.cuda.graph(graph, pool=graph_pool):
+        d1_o, d2_o, drafts_o, accepts_o, sampled_o, p_o, q_o = preamble()
+        ex.spec_d1.copy_(d1_o)
+        ex.spec_d2.copy_(d2_o)
+        ex.spec_draft_ids.copy_(drafts_o)
+        ex.spec_accepts.copy_(accepts_o)
+        ex.spec_sampled.copy_(sampled_o)
+        if ex.spec_p is not None and p_o is not None:
+            ex.spec_p.copy_(p_o)
+            ex.spec_q.copy_(q_o)
     ex.capturing = False
     dn = list(ex.dn.values())
     ex._rec0_list = [d[2] for d in dn]
@@ -416,8 +439,6 @@ def install(ex):
     ex._rec_srcs = [ex._rec0_list, ex._rec1_list, ex._rec2_list]
     ex._rec_srcs_r3 = ex._rec_srcs
     ex.spec_preamble_graph = graph
-    (ex.spec_d1, ex.spec_d2, ex.spec_draft_ids,
-     ex.spec_accepts, ex.spec_sampled, ex.spec_p, ex.spec_q) = outputs
 
     ex.spec_preamble_graph_r2 = None
     ex._rec_srcs_r2 = None
@@ -488,7 +509,7 @@ def install(ex):
         torch.cuda.synchronize()
         graph_r2 = torch.cuda.CUDAGraph()
         ex.capturing = True
-        with torch.cuda.graph(graph_r2):
+        with torch.cuda.graph(graph_r2, pool=graph_pool):
             preamble_r2()
         ex.capturing = False
         dn_r2 = list(ex.dn.values())

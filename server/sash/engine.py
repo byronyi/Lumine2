@@ -136,7 +136,7 @@ MODEL_MAX_POS = _geo["MODEL_MAX_POS"]  # base-model pretrain ceiling (262144 for
 # pretrain ceiling and is not narrowed by fine-tuning.
 TRAIN_LEN    = config.get_int("TRAIN_LEN")
 MAX_LEN      = config.get_int("MAX_LEN")
-PREFILL_CHUNK = 2048  # chunk long prefills to cap VRAM; streaming turns are typically << this
+PREFILL_CHUNK = max(256, config.get_int("PREFILL_CHUNK"))  # chunk long prefills to cap VRAM; streaming turns are typically << this
 
 # MTP KV is *speculative-step* granular, not token granular: one entry per mtp_graph
 # replay, i.e. ~3 per decode step plus one primer per started reply. Sizing
@@ -766,11 +766,24 @@ def load_weights(path, tp_rank: int | None = None, tp_size: int | None = None):
     w.mtp.o_fp8, w.mtp.o_s  = q_col_shard(ap + "o_proj.weight")
     w.mtp.qn                 = t(ap + "q_norm.weight")
     w.mtp.kn                 = t(ap + "k_norm.weight")
-    mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
-    mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
-    w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
-    w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
-    w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
+    if w4_mlp_mode != "off":
+        mgate_bf16 = slice0(sd[mp + "layers.0.mlp.gate_proj.weight"]).to(DTYPE).to(DEVICE)
+        mup_bf16   = slice0(sd[mp + "layers.0.mlp.up_proj.weight"]).to(DTYPE).to(DEVICE)
+        w.mtp.gateup_w4, w.mtp.gateup_sg = pack_w4_g128(torch.cat([mgate_bf16, mup_bf16], dim=0), device=DEVICE)
+        del mgate_bf16, mup_bf16
+        mdown_bf16 = slice1(sd[mp + "layers.0.mlp.down_proj.weight"]).to(DTYPE).to(DEVICE)
+        w.mtp.down_w4, w.mtp.down_sg = pack_w4_g128(mdown_bf16, device=DEVICE)
+        del mdown_bf16
+        w.mtp.gateup_fp8 = w.mtp.gateup_s = None
+        w.mtp.down_fp8 = w.mtp.down_s = None
+    else:
+        mgate_fp8, mgate_s = q_row_shard(mp + "layers.0.mlp.gate_proj.weight")
+        mup_fp8,   mup_s   = q_row_shard(mp + "layers.0.mlp.up_proj.weight")
+        w.mtp.gateup_fp8 = torch.cat([mgate_fp8, mup_fp8], dim=0)
+        w.mtp.gateup_s   = torch.cat([mgate_s,   mup_s  ], dim=1)
+        w.mtp.down_fp8, w.mtp.down_s = q_col_shard(mp + "layers.0.mlp.down_proj.weight")
+        w.mtp.gateup_w4 = w.mtp.gateup_sg = None
+        w.mtp.down_w4 = w.mtp.down_sg = None
     w.mtp.norm               = t(mp + "norm.weight")
 
     # ── ViT weights (present when model has a vision encoder) ────────────────
@@ -1176,7 +1189,7 @@ def dn_decode_spec_t4(h, lw, ex, i):
     assert B == 1, "GDN T4 kernel supports the single-session executor only"
     qk_inner = LOCAL_DN_KEY_HEADS * DN_DIM
     v_inner = LOCAL_DN_VAL_HEADS * DN_DIM
-    conv, rec_in, _, _, _, _, mid0, mid1, mid2 = ex.dn[i]
+    conv, rec_in, rec0, rec1, rec2, _, mid0, mid1, mid2 = ex.dn[i]
     out = fp8w_bf16a_gemm(h, lw.in_fp8, lw.in_s)
     iqkv, iz, ib = lw.in_split
     qkv, z, b, a = out.split([iqkv, iz, ib, ib], dim=-1)
@@ -1185,7 +1198,8 @@ def dn_decode_spec_t4(h, lw, ex, i):
     k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
     v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
     out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
-                                  rec_in, scale=DN_DIM ** -0.5)
+                                  rec_in, scale=DN_DIM ** -0.5,
+                                  rec0=rec0, rec1=rec1, rec2=rec2)
     if ex.capturing or getattr(ex, "_record_dn_snaps", False):
         ex.dn[i][2] = rec0
         ex.dn[i][3] = rec1
@@ -1256,7 +1270,7 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             o_part, o_sk = fp8a_decode_gemm_part(go_fp8, go_sc, lw.o_fp8, lw.o_s)
             h2_fp8, h2_sc = splitk_add_rms_norm_fp8(o_part, lw.o_s, x, lw.norm2, o_sk, tp_ctx=tp_ctx)
         else:
-            conv, rec_in, _, _, _, _, mid0, mid1, mid2 = ex.dn[i]
+            conv, rec_in, rec0, rec1, rec2, _, mid0, mid1, mid2 = ex.dn[i]
             in_out = fp8a_decode_gemm(h_fp8, h_sc, lw.in_fp8, lw.in_s).view(B, T, -1)
             iqkv, iz, ib = lw.in_split
             qkv, z, b, a = in_out.split([iqkv, iz, ib, ib], dim=-1)
@@ -1265,7 +1279,8 @@ def decode_trunk_forward(x, w, ex, cos, sin):
             k = qkv_all[..., qk_inner:2*qk_inner].view(B, 4, LOCAL_DN_KEY_HEADS, DN_DIM)
             v = qkv_all[..., 2*qk_inner:].view(B, 4, LOCAL_DN_VAL_HEADS, DN_DIM)
             out4, rec0, rec1, rec2 = gdn_t4(lw.A_log, a, b, lw.dt, q, k, v,
-                                            rec_in, scale=DN_DIM ** -0.5)
+                                            rec_in, scale=DN_DIM ** -0.5,
+                                            rec0=rec0, rec1=rec1, rec2=rec2)
             if record_snaps:
                 ex.dn[i][2] = rec0
                 ex.dn[i][3] = rec1
@@ -1309,8 +1324,12 @@ def _mtp_body(h, ex, cos, sin):
     h_n = gemma_rms_norm(h, w.mtp.norm1)
     attn_out = _mtp_attn(h_n, ex, cos, sin)
     h_n2 = fused_add_gemma_rms_norm(h, attn_out, w.mtp.norm2)
-    gate, up = fp8w_bf16a_gemm(h_n2, w.mtp.gateup_fp8, w.mtp.gateup_s).chunk(2, dim=-1)
-    mtp_down = fp8w_bf16a_gemm(fused_silu_mul_bf16(gate, up), w.mtp.down_fp8, w.mtp.down_s)
+    if getattr(w.mtp, "gateup_w4", None) is not None:
+        gate, up = w4a16_decode_gemm(h_n2, w.mtp.gateup_w4, w.mtp.gateup_sg).chunk(2, dim=-1)
+        mtp_down = w4a16_decode_gemm(fused_silu_mul_bf16(gate, up), w.mtp.down_w4, w.mtp.down_sg)
+    else:
+        gate, up = fp8w_bf16a_gemm(h_n2, w.mtp.gateup_fp8, w.mtp.gateup_s).chunk(2, dim=-1)
+        mtp_down = fp8w_bf16a_gemm(fused_silu_mul_bf16(gate, up), w.mtp.down_fp8, w.mtp.down_s)
     if tp_ctx is not None:
         tp_ctx.allreduce_bf16_(mtp_down, channel="mtp")
     act = fused_add_gemma_rms_norm(h, mtp_down, w.mtp.norm)
@@ -1609,11 +1628,18 @@ def vit_forward(pixel_values, grid_thw, vit_w):
         stream.wait_stream(torch.cuda.current_stream(pixel_values.device))
         with torch.cuda.stream(stream):
             for _ in range(3):
-                _vit_forward_eager(static_pixels, cpu_grid, vit_w)
+                warm_out = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
         stream.synchronize()
+        # Allocate output outside the shared graph pool so mutually-exclusive
+        # ViT shapes and decode graphs can reuse one CUDA graph memory pool.
+        output = torch.empty_like(warm_out)
+        del warm_out
+        vit_pool = getattr(vit_w, "_cuda_graph_pool", None)
+        if vit_pool is None:
+            vit_pool = vit_w._cuda_graph_pool = torch.cuda.graph_pool_handle()
         graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph, stream=stream):
-            output = _vit_forward_eager(static_pixels, cpu_grid, vit_w)
+        with torch.cuda.graph(graph, pool=vit_pool, stream=stream):
+            output.copy_(_vit_forward_eager(static_pixels, cpu_grid, vit_w))
         entry = (graph, static_pixels, output)
         cache[key] = entry
         print(f"[ViT graph] captured grid={grid}, cached_shapes={len(cache)}", flush=True)
@@ -1710,12 +1736,15 @@ class GraphExecutor:
                 qkv_inner = (LOCAL_DN_KEY_HEADS * 2 + LOCAL_DN_VAL_HEADS) * DN_DIM
                 conv      = torch.zeros(1, DN_CONV - 1, qkv_inner, dtype=DTYPE, device=DEVICE).permute(0, 2, 1)
                 rec_in    = torch.zeros(1, LOCAL_DN_VAL_HEADS, DN_DIM, DN_DIM, dtype=torch.float32, device=DEVICE)
+                rec0      = torch.empty_like(rec_in)
+                rec1      = torch.empty_like(rec_in)
+                rec2      = torch.empty_like(rec_in)
                 conv_mid0 = torch.zeros_like(conv)
                 conv_mid1 = torch.zeros_like(conv)
                 conv_mid2 = torch.zeros_like(conv)
-                # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (set at capture)
+                # [0]=conv [1]=rec_in [2]=rec0 [3]=rec1 [4]=rec2 [5]=rec3 (shared across decode graphs)
                 # [6]=conv_mid0  [7]=conv_mid1  [8]=conv_mid2
-                self.dn[i] = [conv, rec_in, None, None, None, None, conv_mid0, conv_mid1, conv_mid2]
+                self.dn[i] = [conv, rec_in, rec0, rec1, rec2, None, conv_mid0, conv_mid1, conv_mid2]
         _al = sorted(ATTN_LAYERS)
         self.kv_first_attn = _al[0] if _al else -1
         self.kv_seqlens = torch.zeros(1, dtype=torch.int32, device=DEVICE)
@@ -2080,11 +2109,11 @@ class GraphExecutor:
             x = _embed(w, self.tok)
             hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
             self.kv_seq += T   # external increment — not captured in graph
-            _target_head(hidden, self)
+            _warm_out = _target_head(hidden, self)
             self.mtp_hidden_in.copy_(hidden[:, 0:1, :])
             self.mtp_cos.copy_(self.rope_cos[pos:pos+1])
             self.mtp_sin.copy_(self.rope_sin[pos:pos+1])
-            _, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+            _mtp_warm_h, _mtp_warm_logits = _mtp_forward(self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
             if not is_rank1:
                 _draft_sample(_mtp_warm_logits[0, 0].float(), w)
             pos += T
@@ -2092,30 +2121,41 @@ class GraphExecutor:
         self.reset(_sync_tp2=False)
         self.draft_id = torch.zeros(1, 1, dtype=torch.long, device=DEVICE)
         self.spec_q0 = torch.zeros_like(_mtp_warm_logits)
+        # Pre-allocate persistent graph outputs outside the shared CUDA graph pool
+        # so g1, g2, speculative preambles, and ViT graphs reuse one private pool
+        # (~400-500 MiB VRAM saved; these graphs never execute concurrently).
+        self.hidden         = torch.empty_like(hidden)
+        self.out_logits     = torch.empty_like(_warm_out)
+        self.mtp_h_out_     = torch.empty_like(_mtp_warm_h)
+        self.mtp_logits_out = torch.empty_like(_mtp_warm_logits)
+        del hidden, _warm_out, _mtp_warm_h, _mtp_warm_logits
+        self._graph_pool = torch.cuda.graph_pool_handle()
+        if getattr(w, "vit", None) is not None and getattr(w.vit, "_cuda_graph_pool", None) is None:
+            w.vit._cuda_graph_pool = self._graph_pool
         # Graph 1: T=4 main model decode
         g1 = torch.cuda.CUDAGraph()
         self.capturing = True
-        with torch.cuda.graph(g1):
+        with torch.cuda.graph(g1, pool=self._graph_pool):
             x = _embed(w, self.tok)
-            hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
-            out = _target_head(hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
+            _g1_hidden = decode_trunk_forward(x, w, self, self.cos, self.sin)
+            _g1_out = _target_head(_g1_hidden, self)   # [1, T, VOCAB] (or half shard on rank 1)
+            self.hidden.copy_(_g1_hidden)
+            self.out_logits.copy_(_g1_out)
         self.capturing = False
         # Graph 2: MTP T=1 decode — exposes output hidden, spec_q0, and sampled next d0 in-graph
         g2 = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(g2):
-            mtp_h_out, mtp_logits = _mtp_forward(
+        with torch.cuda.graph(g2, pool=self._graph_pool):
+            _g2_h, _g2_logits = _mtp_forward(
                 self.mtp_hidden_in, self.mtp_tok_in, self, self.mtp_cos, self.mtp_sin)
+            self.mtp_h_out_.copy_(_g2_h)
+            self.mtp_logits_out.copy_(_g2_logits)
             if not is_rank1:
-                self.spec_q0.copy_(mtp_logits)
-                self.draft_id.copy_(_draft_sample(mtp_logits[0, 0].float(), w))
+                self.spec_q0.copy_(_g2_logits)
+                self.draft_id.copy_(_draft_sample(_g2_logits[0, 0].float(), w))
             if getattr(self, "tp_ctx", None) is not None:
                 self.tp_ctx.bcast_i64(self.draft_id)
         self.graph          = g1
         self.mtp_graph      = g2
-        self.hidden         = hidden       # graph-internal [1, T, HIDDEN]; valid after g1 replay
-        self.out_logits     = out          # graph-internal [1, T, VOCAB];  valid after g1 replay
-        self.mtp_logits_out = mtp_logits   # graph-internal [1, 1, VOCAB];  valid after g2 replay
-        self.mtp_h_out_     = mtp_h_out    # graph-internal [1, 1, HIDDEN]; valid after g2 replay
         dn_vals = list(self.dn.values())
         self._rec_in_list    = [d[1] for d in dn_vals]
         self._rec0_list      = [d[2] for d in dn_vals]
@@ -2448,6 +2488,7 @@ class GraphExecutor:
             self.spec_counter.copy_(counter_saved)
             torch.set_rng_state(cpu_rng)
             torch.cuda.set_rng_state(cuda_rng)
+            torch.cuda.empty_cache()
             torch.cuda.synchronize()
 
     def decode_step_spec4(self, req, confirm_id, draft_id):
